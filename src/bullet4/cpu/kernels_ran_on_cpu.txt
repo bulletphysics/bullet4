@@ -1,0 +1,86 @@
+# Kernels that ran on the CPU backend (collect_kernels.py): file, kernel as launched, and the configurations of render_boxes.py's scene they ran in.
+BroadphaseCollision/kernels/MMP_ActiveBodiesCUDA.cu	classifyKernel	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_ActiveBodiesCUDA.cu	markLargeKernel	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_ActiveBodiesCUDA.cu	queryStaticKernel	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_ActiveBodiesCUDA.cu	updateListedAabbsKernel	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	assignMortonCodesAndAabbIndiciesImpl	--broadphase lbvh, picking
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	assignMortonCodesCountedImpl	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	buildAabbsBottomUpImpl	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	buildBinaryRadixTreeAabbsRecursiveImpl	--broadphase lbvh, picking
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	buildBinaryRadixTreeInternalNodesImpl	--broadphase lbvh, picking
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	buildBinaryRadixTreeLeafNodesImpl	--broadphase lbvh, picking
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	calculateOverlappingPairsCountedImpl	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	commonPrefixesCountedImpl	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	computeAdjacentPairCommonPrefixImpl	--broadphase lbvh, picking
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	findAllNodesMergedAabbImpl	--broadphase lbvh, picking
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	findDistanceFromRootImpl	--broadphase lbvh, picking
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	findLeafIndexRangesImpl	--broadphase lbvh, picking
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	internalNodesCountedImpl	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	largeAabbAabbTestCountedImpl	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	leafIndexRangesCountedImpl	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	leafNodesCountedImpl	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	mergedAabbFinalImpl	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	plbvhLargeAabbRayTestImpl	picking
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	plbvhRayTraverseImpl	picking
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	separateAabbsCountedImpl	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	separateAabbsImpl	--broadphase lbvh, picking
+BroadphaseCollision/kernels/MMP_ParallelLinearBvhCUDA.cu	separateAndMergeAabbsCountedImpl	--broadphase lbvh
+BroadphaseCollision/kernels/MMP_SapKernelsCUDA.cu	computePairsKernelOriginalImpl	--broadphase sap
+BroadphaseCollision/kernels/MMP_SapKernelsCUDA.cu	computePairsKernelTwoArraysImpl	--broadphase sap
+BroadphaseCollision/kernels/MMP_SapKernelsCUDA.cu	flipFloatKernelImpl	--broadphase sap
+BroadphaseCollision/kernels/MMP_SapKernelsCUDA.cu	prepareSumVarianceKernelImpl	--broadphase sap
+BroadphaseCollision/kernels/MMP_SapKernelsCUDA.cu	reduceVarianceSumsStage1Kernel	--broadphase sap
+BroadphaseCollision/kernels/MMP_SapKernelsCUDA.cu	scatterKernelImpl	--broadphase sap
+BroadphaseCollision/kernels/MMP_SapKernelsCUDA.cu	selectBestVarianceAxisKernelImpl	--broadphase sap
+MMP_ProfileCountsCUDA.cu	sumPointsKernel	--batching parallel, --batching serial, --batching legacy, --broadphase lbvh, --broadphase sap, --pgs-classic, --no-determinism-sort, 40x40x40, MMP_COLOUR_CONTACTS=0 --batching parallel, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, picking
+MMP_RenderSyncCUDA.cu	queryBodyKernel	picking
+NarrowphaseCollision/kernels/MMP_PrimitiveContactsCUDA.cu	primitiveContactsKernelImpl	MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+NarrowphaseCollision/kernels/MMP_SatCUDA.cu	findCompoundPairsKernel	MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+NarrowphaseCollision/kernels/MMP_SatCUDA.cu	findSeparatingAxisEdgeEdgeKernelImpl	MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+NarrowphaseCollision/kernels/MMP_SatCUDA.cu	findSeparatingAxisVertexFaceKernelImpl	MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+NarrowphaseCollision/kernels/MMP_SatClipHullContactsCUDA.cu	clipFacesAndFindContactsKernelImpl	MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+NarrowphaseCollision/kernels/MMP_SatClipHullContactsCUDA.cu	findClippingFacesKernelImpl	MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+NarrowphaseCollision/kernels/MMP_SatClipHullContactsCUDA.cu	newContactReductionKernelImpl	MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+ParallelPrimitives/kernels/MMP_BoundSearchKernelsCUDA.cu	searchSortDataLowerKernel	--pgs-classic, MMP_COLOUR_CONTACTS=0 --batching parallel
+ParallelPrimitives/kernels/MMP_BoundSearchKernelsCUDA.cu	searchSortDataUpperKernel	--pgs-classic, MMP_COLOUR_CONTACTS=0 --batching parallel
+ParallelPrimitives/kernels/MMP_BoundSearchKernelsCUDA.cu	subtractKernel	--pgs-classic, MMP_COLOUR_CONTACTS=0 --batching parallel
+ParallelPrimitives/kernels/MMP_CopyKernelsCUDA.cu	clampCountKernel	--batching parallel, --batching serial, --batching legacy, --broadphase lbvh, --broadphase sap, --pgs-classic, --no-determinism-sort, 40x40x40, MMP_COLOUR_CONTACTS=0 --batching parallel, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, picking
+ParallelPrimitives/kernels/MMP_CopyKernelsCUDA.cu	writeCountsKernel	--batching parallel, --batching serial, --batching legacy, --broadphase lbvh, --broadphase sap, --pgs-classic, --no-determinism-sort, 40x40x40, MMP_COLOUR_CONTACTS=0 --batching parallel, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, picking
+ParallelPrimitives/kernels/MMP_FillKernelsCUDA.cu	fillIntKernel	picking
+ParallelPrimitives/kernels/MMP_FillKernelsCUDA.cu	fillUnsignedIntKernel	--pgs-classic, MMP_COLOUR_CONTACTS=0 --batching parallel
+ParallelPrimitives/kernels/MMP_RadixSort32KernelsCUDA.cu	blockSortDataKernel	--broadphase lbvh, --broadphase sap, --pgs-classic, --no-determinism-sort, picking
+ParallelPrimitives/kernels/MMP_RadixSort32KernelsCUDA.cu	padSortDataKernel	MMP_COLOUR_CONTACTS=0 --batching parallel
+ParallelPrimitives/kernels/MMP_RadixSort32KernelsCUDA.cu	prefixScanKernel	MMP_COLOUR_CONTACTS=0 --batching parallel
+ParallelPrimitives/kernels/MMP_RadixSort32KernelsCUDA.cu	sortAndScatterSortDataKernel	MMP_COLOUR_CONTACTS=0 --batching parallel
+ParallelPrimitives/kernels/MMP_RadixSort32KernelsCUDA.cu	streamCountSortDataKernel	MMP_COLOUR_CONTACTS=0 --batching parallel
+Raycast/kernels/MMP_RayCastKernelsCUDA.cu	findRayRigidPairIndexRangesImpl	picking
+Raycast/kernels/MMP_RayCastKernelsCUDA.cu	rayCastPairsKernelImpl	picking
+RigidBody/kernels/MMP_BatchingKernelsFastCUDA.cu	createBatchesSerialImpl	MMP_COLOUR_CONTACTS=0 --batching parallel
+RigidBody/kernels/MMP_BatchingKernelsNewCUDA.cu	createBatchesNewImpl	--pgs-classic
+RigidBody/kernels/MMP_DviSolverCUDA.cu	copySubsetKernel	picking
+RigidBody/kernels/MMP_IntegrateKernelCUDA.cu	integrateTransformsKernelImpl	--pgs-classic
+RigidBody/kernels/MMP_JointSolverCUDA.cu	prepareSoftJointsImpl	picking
+RigidBody/kernels/MMP_PgsManifoldKernelsCUDA.cu	exportJointBodiesKernel	picking
+RigidBody/kernels/MMP_PgsManifoldKernelsCUDA.cu	finalizeBodiesKernel	--no-determinism-sort, MMP_COLOUR_CONTACTS=0 --batching parallel, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+RigidBody/kernels/MMP_PgsManifoldKernelsCUDA.cu	gatherWarmKeysKernel	--no-determinism-sort
+RigidBody/kernels/MMP_PgsManifoldKernelsCUDA.cu	integratePositionsKernel	--no-determinism-sort, MMP_COLOUR_CONTACTS=0 --batching parallel, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+RigidBody/kernels/MMP_PgsManifoldKernelsCUDA.cu	integrateVelocitiesKernel	--no-determinism-sort, MMP_COLOUR_CONTACTS=0 --batching parallel, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+RigidBody/kernels/MMP_PgsManifoldKernelsCUDA.cu	prepareBodiesKernel	--no-determinism-sort, MMP_COLOUR_CONTACTS=0 --batching parallel, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, picking
+RigidBody/kernels/MMP_PgsManifoldKernelsCUDA.cu	prepareContactsKernel	--no-determinism-sort, MMP_COLOUR_CONTACTS=0 --batching parallel, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+RigidBody/kernels/MMP_PgsManifoldKernelsCUDA.cu	rekeyByBodyAKernel	--no-determinism-sort
+RigidBody/kernels/MMP_PgsManifoldKernelsCUDA.cu	solveColourKernel<PassType>	--no-determinism-sort, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+RigidBody/kernels/MMP_PgsManifoldKernelsCUDA.cu	solvePassKernel<PASS_PUSH>	MMP_COLOUR_CONTACTS=0 --batching parallel
+RigidBody/kernels/MMP_PgsManifoldKernelsCUDA.cu	solvePassKernel<PASS_RELAX>	MMP_COLOUR_CONTACTS=0 --batching parallel
+RigidBody/kernels/MMP_PgsManifoldKernelsCUDA.cu	solvePassKernel<PASS_WARM_START>	MMP_COLOUR_CONTACTS=0 --batching parallel
+RigidBody/kernels/MMP_PgsManifoldKernelsCUDA.cu	stampSlotsKernel	--broadphase lbvh, --broadphase sap, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+RigidBody/kernels/MMP_PgsManifoldKernelsCUDA.cu	storeImpulsesKernel	--no-determinism-sort, MMP_COLOUR_CONTACTS=0 --batching parallel, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+RigidBody/kernels/MMP_SolveContactCUDA.cu	batchSolveKernelContactImpl	--pgs-classic
+RigidBody/kernels/MMP_SolveFrictionCUDA.cu	batchSolveKernelFrictionImpl	--pgs-classic
+RigidBody/kernels/MMP_SolverSetup2CUDA.cu	copyConstraintKernelImpl	--broadphase lbvh, --broadphase sap, --pgs-classic, MMP_COLOUR_CONTACTS=0 --batching parallel, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+RigidBody/kernels/MMP_SolverSetup2CUDA.cu	determinismKeysKernel	--broadphase lbvh, --broadphase sap, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+RigidBody/kernels/MMP_SolverSetup2CUDA.cu	reorderContactKernelImpl	--pgs-classic, MMP_COLOUR_CONTACTS=0 --batching parallel
+RigidBody/kernels/MMP_SolverSetup2CUDA.cu	reorderContactsKernel	--broadphase lbvh, --broadphase sap, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1
+RigidBody/kernels/MMP_SolverSetup2CUDA.cu	setSortDataKernelImpl	--pgs-classic, MMP_COLOUR_CONTACTS=0 --batching parallel
+RigidBody/kernels/MMP_SolverSetupCUDA.cu	contactToConstraintKernelImpl	--pgs-classic
+RigidBody/kernels/MMP_UpdateAabbsKernelCUDA.cu	clearOverlappingPairsKernelImpl	--batching parallel, --batching serial, --batching legacy, --broadphase lbvh, --broadphase sap, --pgs-classic, --no-determinism-sort, 40x40x40, MMP_COLOUR_CONTACTS=0 --batching parallel, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, picking
+RigidBody/kernels/MMP_UpdateAabbsKernelCUDA.cu	initializeGpuAabbsFullKernel	--batching parallel, --batching serial, --batching legacy, --broadphase lbvh, --broadphase sap, --pgs-classic, --no-determinism-sort, 40x40x40, MMP_COLOUR_CONTACTS=0 --batching parallel, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, MMP_CPU_HULL_KERNELS=1 MMP_CPU_SOLVER_KERNELS=1, picking

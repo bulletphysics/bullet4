@@ -1,0 +1,7 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+// Freestanding <cstddef> for the microduck core.
+#pragma once
+#include <cstdint>
+typedef decltype(nullptr) nullptr_t;

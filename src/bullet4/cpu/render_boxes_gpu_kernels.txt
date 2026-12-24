@@ -1,0 +1,49 @@
+# Kernels headless render_boxes.py launches on a GPU (default 40x40x40 scene: SAP, SAT box-box, parallel batching,
+# PGS manifold model), from nsys --cuda-graph-trace=node; namespaces dropped. Library kernels (CUB) included.
+# A second column names the file, for a kernel name that two files define.
+addOffsetKernel	MMP_PrefixScanKernelsCUDA.cu
+clampCountKernel
+clearOverlappingPairsKernelImpl
+clipFacesAndFindContactsKernelImpl
+computePairsKernelLocalSharedMemoryImpl
+computePairsKernelTwoArraysImpl
+copyConstraintKernelImpl
+createBatchesFastImpl
+determinismKeysKernel
+fillUnsignedIntKernel
+findClippingFacesKernelImpl
+findCompoundPairsKernelImpl
+findSeparatingAxisEdgeEdgeKernelImpl
+findSeparatingAxisVertexFaceKernelImpl
+flipFloatKernelImpl
+initializeGpuAabbsFullKernel
+localScanKernel	MMP_PrefixScanKernelsCUDA.cu
+newContactReductionKernelImpl
+padSortDataKernel
+finalizeBodiesKernel
+integratePositionsKernel
+integrateVelocitiesKernel
+prepareBodiesKernel
+prepareContactsKernel
+solvePassKernel	MMP_PgsManifoldKernelsCUDA.cu
+stampSlotsKernel
+storeImpulsesKernel
+prefixScanKernel
+prepareSumVarianceKernelImpl
+primitiveContactsKernelImpl
+reduceVarianceSumsStage1Kernel
+reorderContactKernelImpl
+reorderContactsKernel
+scatterKernelImpl
+searchSortDataLowerKernel
+searchSortDataUpperKernel
+selectBestVarianceAxisKernelImpl
+setSortDataKernelImpl
+sortAndScatterSortDataKernel
+streamCountSortDataKernel
+subtractKernel
+topLevelScanKernel	MMP_PrefixScanKernelsCUDA.cu
+writeCountsKernel
+DeviceRadixSortExclusiveSumKernel
+DeviceRadixSortHistogramKernel
+DeviceRadixSortOnesweepKernel

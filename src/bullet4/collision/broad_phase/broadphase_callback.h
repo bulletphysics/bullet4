@@ -1,0 +1,38 @@
+/*
+Bullet Continuous Collision Detection and Physics Library
+Copyright (c) 2003-2013 Erwin Coumans  http://bulletphysics.org
+
+This software is provided 'as-is', without any express or implied warranty.
+In no event will the authors be held liable for any damages arising from the use of this software.
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it freely,
+subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim that you wrote the original software. If you use this software in a product, an acknowledgment in the product documentation would be appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+*/
+
+#ifndef B4_BROADPHASE_CALLBACK_H
+#define B4_BROADPHASE_CALLBACK_H
+
+#include "bullet4/common/vector3.h"
+struct b4_BroadphaseProxy;
+
+struct b4_BroadphaseAabbCallback
+{
+	virtual ~b4_BroadphaseAabbCallback() {}
+	virtual bool process(const b4_BroadphaseProxy* proxy) = 0;
+};
+
+struct b4_BroadphaseRayCallback : public b4_BroadphaseAabbCallback
+{
+	///added some cached data to accelerate ray-AABB tests
+	b4_Vector3 m_rayDirectionInverse;
+	unsigned int m_signs[3];
+	b4_Scalar m_lambda_max;
+
+	virtual ~b4_BroadphaseRayCallback() {}
+};
+
+#endif  //B4_BROADPHASE_CALLBACK_H

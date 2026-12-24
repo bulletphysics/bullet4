@@ -1,0 +1,111 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+// -*- C++ -*-
+/*
+The CPU backend's stand-in for libcu++'s <cuda/atomic>: atomic_ref on host atomics. (Every scope is the same here.)
+A kernel spinning on a flag that another thread of its own block sets cannot finish on the CPU backend: the threads of
+a block run one at a time.
+*/
+#ifndef MMP_CPU_CUDA_ATOMIC
+#define MMP_CPU_CUDA_ATOMIC
+
+#include <cuda_runtime.h>
+
+namespace cuda
+{
+enum thread_scope
+{
+	thread_scope_system,
+	thread_scope_device,
+	thread_scope_block,
+	thread_scope_thread,
+};
+#if defined(_MSC_VER)
+enum memory_order
+{
+	memory_order_relaxed = 0,
+	memory_order_consume = 1,
+	memory_order_acquire = 2,
+	memory_order_release = 3,
+	memory_order_acq_rel = 4,
+	memory_order_seq_cst = 5,
+};
+
+template <class T, thread_scope Scope = thread_scope_system>
+struct atomic_ref
+{
+	T* p;
+	explicit atomic_ref(T& r) : p(&r) {}
+	T load(memory_order = memory_order_seq_cst) const { return ::mmp_cpu::atomicLoad(p); }
+	void store(T v, memory_order = memory_order_seq_cst) const
+	{
+		::mmp_cpu::atomicUpdate(p, [v](T) { return v; });
+	}
+	T exchange(T v, memory_order = memory_order_seq_cst) const
+	{
+		return ::mmp_cpu::atomicUpdate(p, [v](T) { return v; });
+	}
+	T fetch_add(T v, memory_order = memory_order_seq_cst) const
+	{
+		return ::mmp_cpu::atomicUpdate(p, [v](T o) { return (T)(o + v); });
+	}
+	T fetch_sub(T v, memory_order = memory_order_seq_cst) const
+	{
+		return ::mmp_cpu::atomicUpdate(p, [v](T o) { return (T)(o - v); });
+	}
+	T fetch_or(T v, memory_order = memory_order_seq_cst) const
+	{
+		return ::mmp_cpu::atomicUpdate(p, [v](T o) { return (T)(o | v); });
+	}
+	T fetch_and(T v, memory_order = memory_order_seq_cst) const
+	{
+		return ::mmp_cpu::atomicUpdate(p, [v](T o) { return (T)(o & v); });
+	}
+	bool compare_exchange_strong(T& expected, T desired, memory_order = memory_order_seq_cst) const
+	{
+		return ::mmp_cpu::atomicCas(p, &expected, desired);
+	}
+	bool compare_exchange_weak(T& expected, T desired, memory_order = memory_order_seq_cst) const
+	{
+		return ::mmp_cpu::atomicCas(p, &expected, desired);
+	}
+	operator T() const { return load(); }
+};
+#else
+enum memory_order
+{
+	memory_order_relaxed = __ATOMIC_RELAXED,
+	memory_order_consume = __ATOMIC_CONSUME,
+	memory_order_acquire = __ATOMIC_ACQUIRE,
+	memory_order_release = __ATOMIC_RELEASE,
+	memory_order_acq_rel = __ATOMIC_ACQ_REL,
+	memory_order_seq_cst = __ATOMIC_SEQ_CST,
+};
+
+template <class T, thread_scope Scope = thread_scope_system>
+struct atomic_ref
+{
+	T* p;
+	explicit atomic_ref(T& r) : p(&r) {}
+	T load(memory_order o = memory_order_seq_cst) const { return __atomic_load_n(p, (int)o); }
+	void store(T v, memory_order o = memory_order_seq_cst) const { __atomic_store_n(p, v, (int)o); }
+	T exchange(T v, memory_order o = memory_order_seq_cst) const { return __atomic_exchange_n(p, v, (int)o); }
+	T fetch_add(T v, memory_order o = memory_order_seq_cst) const { return __atomic_fetch_add(p, v, (int)o); }
+	T fetch_sub(T v, memory_order o = memory_order_seq_cst) const { return __atomic_fetch_sub(p, v, (int)o); }
+	T fetch_or(T v, memory_order o = memory_order_seq_cst) const { return __atomic_fetch_or(p, v, (int)o); }
+	T fetch_and(T v, memory_order o = memory_order_seq_cst) const { return __atomic_fetch_and(p, v, (int)o); }
+	bool compare_exchange_strong(T& expected, T desired, memory_order o = memory_order_seq_cst) const
+	{
+		return __atomic_compare_exchange_n(p, &expected, desired, false, (int)o, __ATOMIC_RELAXED);
+	}
+	bool compare_exchange_weak(T& expected, T desired, memory_order o = memory_order_seq_cst) const
+	{
+		return __atomic_compare_exchange_n(p, &expected, desired, true, (int)o, __ATOMIC_RELAXED);
+	}
+	operator T() const { return load(); }
+};
+#endif
+}  // namespace cuda
+
+#endif  //MMP_CPU_CUDA_ATOMIC

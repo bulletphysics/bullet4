@@ -1,0 +1,286 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+// Bullet 4 / Metamorphysics Native Binary Format (.b4) — Newton Physics Aligned Schema
+// - Pure FlatBuffers (file_identifier "B4F0") with 64-byte aligned typed SoA vectors
+// - Vocabulary & struct layouts aligned 1:1 with Newton Physics (Model / State / Contacts / GeoType / JointType):
+//     Transform (7x f32: p, q) == wp.transform (body_q)
+//     SpatialVector (6x f32: v, w) == wp.spatial_vector (body_qd)
+// - Self-describing via embedded binary schema (.bfbs DNA) in SceneFile.schema_bfbs
+// - Append-only tables guarantee forward & backward compatibility
+// - Zero physics-engine dependency to read, inspect, replay, or export to LeRobot v3 / HF Hub
+
+namespace b4.io;
+
+file_identifier "B4F0";
+file_extension "b4";
+
+// Aligned with newton.GeoType
+enum GeoType : uint8 {
+  Plane = 0,
+  Hfield = 1,
+  Sphere = 2,
+  Capsule = 3,
+  Ellipsoid = 4,
+  Cylinder = 5,
+  Box = 6,
+  Mesh = 7,
+  ConvexMesh = 8,
+  Cone = 9,
+  SdfGrid = 10,
+  Compound = 11
+}
+
+// Aligned with newton.JointType
+enum JointType : uint8 {
+  Prismatic = 0,
+  Revolute = 1,
+  Ball = 2,
+  Fixed = 3,
+  Free = 4,
+  Distance = 5,
+  D6 = 6
+}
+
+enum MaterialKind : uint8 {
+  Lambertian = 0,
+  Metal = 1,
+  Dielectric = 2,
+  Emissive = 3
+}
+
+enum TextureCodec : uint8 {
+  RawRGB = 0,
+  RawRGBA = 1,
+  Png = 2,
+  MarbleProcedural = 3
+}
+
+enum LightKind : uint8 {
+  Directional = 0,
+  Point = 1,
+  Spot = 2
+}
+
+// Fixed, C-packed math structs (zero per-element vtable overhead; every field is in .bfbs DNA).
+struct Vec3 {
+  x: float;
+  y: float;
+  z: float;
+}
+
+struct Vec4 {
+  x: float;
+  y: float;
+  z: float;
+  w: float;
+}
+
+struct Quat {
+  x: float;
+  y: float;
+  z: float;
+  w: float;
+}
+
+// Exact 7-float layout matching Newton / Warp wp.transform (body_q, shape_transform).
+struct Transform {
+  p: Vec3;
+  q: Quat;
+}
+
+// Exact 6-float layout matching Newton / Warp wp.spatial_vector (body_qd: linear v, angular w).
+struct SpatialVector {
+  v: Vec3;
+  w: Vec3;
+}
+
+// Fast-path 64-byte Bullet 4 CUDA rigid body struct (1:1 DMA when gpu_layout_hash matches,
+// and fully field-introspectable via embedded .bfbs DNA even across engine versions).
+struct GpuRigidBodyData {
+  pos_inv_mass: Vec4;   // xyz = world position, w = inverse mass
+  quat:         Quat;   // xyzw
+  lin_vel_pad:  Vec4;   // xyz = linear velocity
+  ang_vel_pad:  Vec4;   // xyz = angular velocity
+}
+
+table Texture {
+  name: string;
+  width: int32;
+  height: int32;
+  channels: int32 = 3;
+  codec: TextureCodec = RawRGB;
+  pixels: [ubyte] (force_align: 64);
+  flip_y: bool = false;
+}
+
+table Material {
+  name: string;
+  kind: MaterialKind = Lambertian;
+  albedo: Vec4;
+  roughness: float = 0.35;
+  metallic: float = 0.0;
+  texture_index: int32 = -1;
+  texture_scale: float = 1.0;
+  clearcoat: float = 0.0;
+  clearcoat_roughness: float = 0.05;
+  opacity: float = 1.0;
+}
+
+table Light {
+  name: string;
+  kind: LightKind = Directional;
+  position: Vec3;
+  direction: Vec3;
+  color: Vec3;
+  intensity: float = 1.0;
+  cast_shadows: bool = true;
+}
+
+table SkyConfig {
+  zenith: Vec3;
+  horizon: Vec3;
+  ground: Vec3;
+  background: Vec3;
+  exposure: float = 1.0;
+}
+
+// Geometry asset table (referenced by ModelData.shape_index)
+table GeoShape {
+  label: string;
+  geo_type: GeoType = Box;
+  half_extents: Vec3;
+  radius: float = 0.5;
+  half_height: float = 0.5;
+  up_axis: int32 = 1;
+  material_index: int32 = -1;
+  double_sided: bool = false;
+  // Typed, 64B-aligned geometry arrays (directly GPU-uploadable & DNA-introspectable)
+  vertices: [Vec3] (force_align: 64);
+  normals:  [Vec3] (force_align: 64);
+  uvs:      [float] (force_align: 64);
+  indices:  [int32] (force_align: 64);
+  // Optional pre-baked 3D SDF grid
+  sdf_dims: [int32];
+  sdf_origin: Vec3;
+  sdf_voxel_size: float = 0.0;
+  sdf_values: [float] (force_align: 64);
+}
+
+// Batched SoA Model arrays aligned with newton.Model (1 FlatBuffers table for N=100,000+ bodies!)
+// All array payloads are 64-byte aligned for zero-copy mmap -> SIMD / CUDA / Warp / WebGPU.
+table ModelData {
+  body_count: uint32;
+  body_label: [string];
+  body_q:     [Transform]     (force_align: 64);  // (N, 7) exact wp.transform layout!
+  body_qd:    [SpatialVector] (force_align: 64);  // (N, 6) exact wp.spatial_vector layout!
+  body_mass:  [float]         (force_align: 64);
+  body_com:   [Vec3]          (force_align: 64);
+  body_world: [int32]         (force_align: 64);
+
+  shape_index:                [int32] (force_align: 64);
+  shape_material_mu:          [float] (force_align: 64);
+  shape_material_restitution: [float] (force_align: 64);
+  shape_color:                [Vec3]  (force_align: 64);
+  shape_scale:                [Vec3]  (force_align: 64);
+
+  // Optional fast-path Bullet 4 CUDA struct array (tagged with layout hash; fallback to body_q/body_qd above)
+  gpu_layout_hash: uint64 = 0;
+  gpu_bodies: [GpuRigidBodyData] (force_align: 64);
+}
+
+// Per-frame State + Contacts dump aligned with newton.State & newton.Contacts
+// Plays back in 3D with ZERO physics engine and exports cleanly to LeRobot v3.0.
+table StateFrame {
+  sim_time: double = 0.0;
+  step_index: uint64 = 0;
+
+  body_q:  [Transform]     (force_align: 64);  // exact wp.transform layout!
+  body_qd: [SpatialVector] (force_align: 64);  // exact wp.spatial_vector layout!
+  joint_q:  [float] (force_align: 64);
+  joint_qd: [float] (force_align: 64);
+
+  rigid_contact_point0: [Vec3]  (force_align: 64);
+  rigid_contact_normal: [Vec3]  (force_align: 64);
+  rigid_contact_depth:  [float] (force_align: 64);
+  rigid_contact_shape0: [int32] (force_align: 64);
+  rigid_contact_shape1: [int32] (force_align: 64);
+
+  // Optional robotics / RL streams (map 1:1 to LeRobot v3 Parquet columns)
+  obs_state: [float] (force_align: 64);
+  action:    [float] (force_align: 64);
+  reward: float = 0.0;
+}
+
+table CameraPreset {
+  name: string;
+  target: Vec3;
+  distance: float = 12.0;
+  yaw_deg: float = 38.0;
+  pitch_deg: float = -24.0;
+  up_axis: int32 = 1;
+  near_plane: float = 0.01;
+  far_plane: float = 500.0;
+}
+
+table SolverConfig {
+  solver_name: string;
+  broadphase: string;
+  substeps: int32 = 4;
+  push_iterations: int32 = 1;
+  relax_iterations: int32 = 1;
+  dt: float = 0.016666668;
+  gravity: Vec3;
+  up_axis: int32 = 1;
+}
+
+// Namespaced extension table (e.g. "newton.steel", "mujoco", "usd", "lerobot")
+table Extension {
+  ns: string;
+  schema_ver: uint32 = 1;
+  json_meta: string;
+  payload: [ubyte] (force_align: 64);
+}
+
+table SceneFile {
+  format_major: uint16 = 1;
+  format_minor: uint16 = 0;
+  name: string;
+  description: string;
+  source_engine: string;
+  world_count: int32 = 1;
+  up_axis: int32 = 1;
+  gravity: Vec3;
+
+  // Visual / studio environment presets
+  marble_floor: bool = true;
+  floor_half_extent: float = 40.0;
+  floor_tile_period: float = 4.0;
+  background_color: Vec3;
+  light_position: Vec3;
+  shadow_map_world_size: float = 25.0;
+  camera: CameraPreset;
+  solver: SolverConfig;
+
+  // Graphics assets & batched Newton-aligned Model / State arrays
+  textures:  [Texture];
+  materials: [Material];
+  shapes:    [GeoShape];
+  model:     ModelData;
+
+  // Optional recorded trajectory (playable with ZERO physics engine!)
+  states: [StateFrame];
+  fps: float = 60.0;
+  task_description: string;
+  robot_type: string;
+
+  // Extensibility & self-describing .bfbs DNA (like .blend / .bullet SDNA)
+  extensions:  [Extension];
+  schema_bfbs: [ubyte];
+
+  // Extended PBR lighting & sky
+  lights: [Light];
+  sky:    SkyConfig;
+}
+
+root_type SceneFile;

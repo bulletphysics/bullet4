@@ -1,0 +1,23 @@
+{
+  "format": "tds_world",
+  "version": 1,
+  "name": "box_ball",
+  "solver": "tds",
+  "dt": 0.004166666666666667,
+  "substeps": 4,
+  "ground": {"height": 0, "friction": null},
+  "bodies": [
+    {
+      "name": "box",
+      "shape": {"type": "box", "size": [0.4, 0.4, 0.2]},
+      "mass": 2,
+      "position": [0, 0, 0.1]
+    },
+    {
+      "name": "ball",
+      "shape": {"type": "sphere", "radius": 0.1},
+      "mass": 0.5,
+      "position": [0, 0, 0.8]
+    }
+  ]
+}

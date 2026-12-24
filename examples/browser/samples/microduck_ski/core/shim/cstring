@@ -1,0 +1,15 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+// Freestanding <cstring> for the microduck core: memcpy/memset/memmove (the compiler emits them for aggregate copies; the
+// wasm build defines them in src/libc_min.c with bulk-memory instructions, the native build takes libc's).
+#pragma once
+#include <cstdint>
+extern "C" {
+void* memcpy(void* dst, const void* src, size_t n);
+void* memmove(void* dst, const void* src, size_t n);
+void* memset(void* dst, int c, size_t n);
+}
+namespace std {
+using ::memcpy; using ::memmove; using ::memset;
+}  // namespace std

@@ -1,0 +1,159 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+// Freestanding <cmath> for the microduck core, a copy of mmp_online/wuji/shim/cmath plus log1p (no libc, the same in
+// the native and the WebAssembly builds, so that both give bit-identical results):
+//   - IEEE-exact operations are compiler builtins: sqrt (correctly rounded), fabs, copysign, floor, ceil, trunc, rint;
+//   - fmin/fmax follow CUDA (IEEE minNum/maxNum: a NaN operand gives the other one; min(-0, +0) = -0, max = +0);
+//   - the transcendental functions (src/md_math.cpp) take a float, compute in double and round once, so they are
+//     correctly rounded but for rare ties (CUDA's are within 1-3 ulp, its fast-math versions more).
+// Every function here has internal linkage (static inline) or a wm_ prefix, so that nothing merges with the system's
+// libm or libstdc++ in the native test build. The std:: overloads live in an inline namespace for the same reason;
+// tds_bake's kernels_cpu.cpp reaches them with its `using std::sqrt;` etc.
+#pragma once
+#include <cstdint>
+
+extern "C" {
+double wm_sin(double);
+double wm_cos(double);
+double wm_tan(double);
+double wm_exp(double);
+double wm_expm1(double);
+double wm_log(double);
+double wm_log1p(double);
+double wm_atan(double);
+double wm_atan2(double, double);
+double wm_asin(double);
+double wm_acos(double);
+double wm_sinh(double);
+double wm_cosh(double);
+double wm_tanh(double);
+double wm_pow(double, double);
+double wm_sinpi(double);
+double wm_cospi(double);
+}
+
+#define WM_F1(name, impl) \
+  static inline float name(float x) { return float(impl(double(x))); }
+WM_F1(sinf, wm_sin)
+WM_F1(cosf, wm_cos)
+WM_F1(tanf, wm_tan)
+WM_F1(expf, wm_exp)
+WM_F1(expm1f, wm_expm1)
+WM_F1(logf, wm_log)
+WM_F1(log1pf, wm_log1p)
+WM_F1(atanf, wm_atan)
+WM_F1(asinf, wm_asin)
+WM_F1(acosf, wm_acos)
+WM_F1(sinhf, wm_sinh)
+WM_F1(coshf, wm_cosh)
+WM_F1(tanhf, wm_tanh)
+WM_F1(sinpif, wm_sinpi)
+WM_F1(cospif, wm_cospi)
+#undef WM_F1
+static inline float atan2f(float y, float x) { return float(wm_atan2(double(y), double(x))); }
+static inline float powf(float x, float y) { return float(wm_pow(double(x), double(y))); }
+
+static inline float sqrtf(float x) { return __builtin_sqrtf(x); }
+static inline double sqrt(double x) { return __builtin_sqrt(x); }
+static inline float fabsf(float x) { return __builtin_fabsf(x); }
+static inline double fabs(double x) { return __builtin_fabs(x); }
+static inline float copysignf(float x, float y) { return __builtin_copysignf(x, y); }
+static inline double copysign(double x, double y) { return __builtin_copysign(x, y); }
+static inline float floorf(float x) { return __builtin_floorf(x); }
+static inline double floor(double x) { return __builtin_floor(x); }
+static inline float ceilf(float x) { return __builtin_ceilf(x); }
+static inline double ceil(double x) { return __builtin_ceil(x); }
+static inline float truncf(float x) { return __builtin_truncf(x); }
+static inline double trunc(double x) { return __builtin_trunc(x); }
+static inline float rintf(float x) { return __builtin_rintf(x); }
+static inline double rint(double x) { return __builtin_rint(x); }
+
+static inline double sin(double x) { return wm_sin(x); }
+static inline double cos(double x) { return wm_cos(x); }
+static inline double tan(double x) { return wm_tan(x); }
+static inline double exp(double x) { return wm_exp(x); }
+static inline double expm1(double x) { return wm_expm1(x); }
+static inline double log(double x) { return wm_log(x); }
+static inline double log1p(double x) { return wm_log1p(x); }
+static inline double atan(double x) { return wm_atan(x); }
+static inline double atan2(double y, double x) { return wm_atan2(y, x); }
+static inline double asin(double x) { return wm_asin(x); }
+static inline double acos(double x) { return wm_acos(x); }
+static inline double sinh(double x) { return wm_sinh(x); }
+static inline double cosh(double x) { return wm_cosh(x); }
+static inline double tanh(double x) { return wm_tanh(x); }
+static inline double pow(double x, double y) { return wm_pow(x, y); }
+
+static inline bool isfinite(float x) { return __builtin_isfinite(x); }
+static inline bool isfinite(double x) { return __builtin_isfinite(x); }
+static inline bool isnan(float x) { return __builtin_isnan(x); }
+static inline bool isnan(double x) { return __builtin_isnan(x); }
+static inline bool isinf(float x) { return __builtin_isinf(x); }
+static inline bool isinf(double x) { return __builtin_isinf(x); }
+static inline bool signbit(float x) { return __builtin_signbit(x); }
+static inline bool signbit(double x) { return __builtin_signbit(x); }
+
+// CUDA's fminf/fmaxf (PTX min/max.f32): a NaN operand gives the other operand, and -0 < +0
+static inline float fminf(float a, float b) {
+  if (a != a) return b;
+  if (b != b) return a;
+  return a < b ? a : b < a ? b : (__builtin_signbit(a) ? a : b);
+}
+static inline float fmaxf(float a, float b) {
+  if (a != a) return b;
+  if (b != b) return a;
+  return a > b ? a : b > a ? b : (__builtin_signbit(a) ? b : a);
+}
+static inline double fmin(double a, double b) {
+  if (a != a) return b;
+  if (b != b) return a;
+  return a < b ? a : b < a ? b : (__builtin_signbit(a) ? a : b);
+}
+static inline double fmax(double a, double b) {
+  if (a != a) return b;
+  if (b != b) return a;
+  return a > b ? a : b > a ? b : (__builtin_signbit(a) ? b : a);
+}
+
+namespace std {
+inline namespace microduck_shim {
+// float overloads (as <cmath>'s), then double
+#define WM_STD(name, fn, dn)                               \
+  static inline float name(float x) { return ::fn(x); }  \
+  static inline double name(double x) { return ::dn(x); }
+WM_STD(sin, sinf, sin)
+WM_STD(cos, cosf, cos)
+WM_STD(tan, tanf, tan)
+WM_STD(exp, expf, exp)
+WM_STD(expm1, expm1f, expm1)
+WM_STD(log, logf, log)
+WM_STD(log1p, log1pf, log1p)
+WM_STD(atan, atanf, atan)
+WM_STD(asin, asinf, asin)
+WM_STD(acos, acosf, acos)
+WM_STD(sinh, sinhf, sinh)
+WM_STD(cosh, coshf, cosh)
+WM_STD(tanh, tanhf, tanh)
+WM_STD(sqrt, sqrtf, sqrt)
+WM_STD(fabs, fabsf, fabs)
+WM_STD(abs, fabsf, fabs)
+WM_STD(floor, floorf, floor)
+WM_STD(ceil, ceilf, ceil)
+WM_STD(trunc, truncf, trunc)
+#undef WM_STD
+static inline int abs(int x) { return x < 0 ? -x : x; }
+static inline float atan2(float y, float x) { return ::atan2f(y, x); }
+static inline double atan2(double y, double x) { return ::atan2(y, x); }
+static inline float pow(float x, float y) { return ::powf(x, y); }
+static inline double pow(double x, double y) { return ::pow(x, y); }
+static inline float fmin(float a, float b) { return ::fminf(a, b); }
+static inline double fmin(double a, double b) { return ::fmin(a, b); }
+static inline float fmax(float a, float b) { return ::fmaxf(a, b); }
+static inline double fmax(double a, double b) { return ::fmax(a, b); }
+static inline bool isfinite(float x) { return ::isfinite(x); }
+static inline bool isfinite(double x) { return ::isfinite(x); }
+static inline bool isnan(float x) { return ::isnan(x); }
+static inline bool isnan(double x) { return ::isnan(x); }
+}  // namespace microduck_shim
+}  // namespace std

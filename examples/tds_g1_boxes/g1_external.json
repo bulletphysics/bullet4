@@ -1,0 +1,18 @@
+{
+  "format": "tds_world",
+  "version": 1,
+  "name": "g1_external",
+  "solver": "external",
+  "dt": 0.002777777777777778,
+  "substeps": 6,
+  "bodies": [
+    {
+      "name": "g1",
+      "urdf": "unitree_g1/g1_29dof_with_hand_rev_1_0.urdf",
+      "floating": true,
+      "position": [0, 0, 0.793],
+      "control": {"mode": "pd", "kp": 1000, "kd": 10, "armature": 0.01},
+      "collision": {"links": "all"}
+    }
+  ]
+}
