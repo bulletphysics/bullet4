@@ -149,6 +149,12 @@ struct TinyPathTracerScene {
   unsigned int vbo{0};
   const float* vertices{nullptr};  // xyzw, normal, uv
   const float* instances{nullptr};  // four arrays of float4: position, xyzw quaternion, color, scale
+  // Optional separate host arrays for the four instance streams (used on macOS to feed Metal
+  // directly from CPU shadow buffers without a stalling glGetBufferSubData readback).
+  const float* inst_pos{nullptr};
+  const float* inst_orn{nullptr};
+  const float* inst_color{nullptr};
+  const float* inst_scale{nullptr};
   unsigned long long vertex_version{0}, instance_version{0};
   long long vertex_bytes{0};  // the vertex part of the vbo, the instances after it
   int total_instances{0};

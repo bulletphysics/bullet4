@@ -1869,7 +1869,11 @@ void ExampleBrowser::drawRightDockedPanel(float topY)
 		if (m_host->supportsPathTracer())
 		{
 			int rendIdx = m_host->pathTracerEnabled() ? 1 : 0;
+#ifdef __APPLE__
+			const char* rends[] = {"OpenGL 3", "Metal Path Tracer"};
+#else
 			const char* rends[] = {"OpenGL 3", "CUDA Path Tracer"};
+#endif
 			if (ImGui::Combo("Renderer", &rendIdx, rends, 2))
 			{
 				chooseRenderer(rendIdx == 1);

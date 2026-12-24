@@ -45,6 +45,7 @@
     #define MyNSRightMouseDragged NSEventTypeRightMouseDragged
     #define MyNSOtherMouseDragged NSEventTypeOtherMouseDragged
     #define MyNSScrollWheel NSEventTypeScrollWheel
+    #define MyNSEventTypeMagnify NSEventTypeMagnify
 
 
 #else
@@ -70,6 +71,7 @@
     #define MyNSRightMouseDragged NSRightMouseDragged
     #define MyNSOtherMouseDragged NSOtherMouseDragged
     #define MyNSScrollWheel NSScrollWheel
+    #define MyNSEventTypeMagnify 30
 
 
 #endif
@@ -443,6 +445,7 @@ int Mac_createWindow(struct MacOpenGLWindowInternalData* m_internalData,struct M
     
     
     [m_internalData->m_window setDelegate:(id) m_internalData->m_myview];
+    [m_internalData->m_window setAcceptsMouseMovedEvents:YES];
     
     [m_internalData->m_window makeKeyAndOrderFront: nil];
     
@@ -791,56 +794,60 @@ NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
          inMode:NSDefaultRunLoopMode
          //		  inMode:NSEventTrackingRunLoopMode
          dequeue:YES];
+        if (!event)
+            break;
+        handledEvent = false;
         
 		//NSShiftKeyMask              = 1 << 17,
 		//NSControlKeyMask
 
 		if ([event type] == MyNSEventTypeFlagsChanged)
 		{
-			int modifiers = [event modifierFlags];
+			NSUInteger modifiers = [event modifierFlags];
 
-			if (m_internalData->m_keyboardCallback)
+			if ((modifiers & MyNSEventModifierFlagShift))
 			{
-				if ((modifiers & MyNSEventModifierFlagShift))
-				{
+				if (m_internalData->m_keyboardCallback)
 					m_internalData->m_keyboardCallback(TINY_KEY_SHIFT,1);
-					m_internalData->m_modifierFlags |= MY_MAC_SHIFTKEY;
-				}else
+				m_internalData->m_modifierFlags |= MY_MAC_SHIFTKEY;
+			}else
+			{
+				if (m_internalData->m_modifierFlags& MY_MAC_SHIFTKEY)
 				{
-					if (m_internalData->m_modifierFlags& MY_MAC_SHIFTKEY)
-					{
+					if (m_internalData->m_keyboardCallback)
 						m_internalData->m_keyboardCallback(TINY_KEY_SHIFT,0);	
-						m_internalData->m_modifierFlags &= ~MY_MAC_SHIFTKEY;
-					}
+					m_internalData->m_modifierFlags &= ~MY_MAC_SHIFTKEY;
 				}
-				if (modifiers & MyNSEventModifierFlagControl)
-				{
-					m_internalData->m_keyboardCallback(TINY_KEY_CONTROL,1);
-					m_internalData->m_modifierFlags |= MY_MAC_CONTROL_KEY;
-				} else
-				{
-					if (m_internalData->m_modifierFlags&MY_MAC_CONTROL_KEY)
-					{
-						m_internalData->m_keyboardCallback(TINY_KEY_CONTROL,0);
-						m_internalData->m_modifierFlags &= ~MY_MAC_CONTROL_KEY;
-					}
-				}
-				if (modifiers & MyNSEventModifierFlagOption)
-				{
-					m_internalData->m_keyboardCallback(TINY_KEY_ALT,1);
-					m_internalData->m_modifierFlags |= MY_MAC_ALTKEY;
-				} else
-				{
-						if (m_internalData->m_modifierFlags&MY_MAC_ALTKEY)
-						{
-								m_internalData->m_keyboardCallback(TINY_KEY_ALT,0);
-								m_internalData->m_modifierFlags &= ~MY_MAC_ALTKEY;
-
-						}
-				}
-				//handle NSCommandKeyMask
-				
 			}
+			if (modifiers & MyNSEventModifierFlagControl)
+			{
+				if (m_internalData->m_keyboardCallback)
+					m_internalData->m_keyboardCallback(TINY_KEY_CONTROL,1);
+				m_internalData->m_modifierFlags |= MY_MAC_CONTROL_KEY;
+			} else
+			{
+				if (m_internalData->m_modifierFlags&MY_MAC_CONTROL_KEY)
+				{
+					if (m_internalData->m_keyboardCallback)
+						m_internalData->m_keyboardCallback(TINY_KEY_CONTROL,0);
+					m_internalData->m_modifierFlags &= ~MY_MAC_CONTROL_KEY;
+				}
+			}
+			if (modifiers & MyNSEventModifierFlagOption)
+			{
+				if (m_internalData->m_keyboardCallback)
+					m_internalData->m_keyboardCallback(TINY_KEY_ALT,1);
+				m_internalData->m_modifierFlags |= MY_MAC_ALTKEY;
+			} else
+			{
+				if (m_internalData->m_modifierFlags&MY_MAC_ALTKEY)
+				{
+					if (m_internalData->m_keyboardCallback)
+						m_internalData->m_keyboardCallback(TINY_KEY_ALT,0);
+					m_internalData->m_modifierFlags &= ~MY_MAC_ALTKEY;
+				}
+			}
+			//handle NSCommandKeyMask
 		}
 		if ([event type] == MyNSKeyUp)
         {
@@ -1001,18 +1008,49 @@ NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
         
         if ([event type] == MyNSScrollWheel)
         {
-            float dy, dx;
-            dy = [ event deltaY ];
-            dx = [ event deltaX ];
-            
-            if (m_internalData->m_wheelCallback)
-			{
-				handledEvent = true;
-                (*m_internalData->m_wheelCallback)(dx,dy);
-			}
-          //  m_cameraDistance -= dy*0.1;
-            // m_azi -= dx*0.1;
-            
+            float dx = 0.0f, dy = 0.0f;
+            if ([event hasPreciseScrollingDeltas])
+            {
+                // Trackpad / Magic Mouse: smooth point deltas (~28 pts ~= 1 wheel notch = 10 units).
+                dx = (float)[event scrollingDeltaX] * 0.35f;
+                dy = (float)[event scrollingDeltaY] * 0.35f;
+            }
+            else
+            {
+                // Discrete scroll wheel: line deltas (1 line ~= 10 units, matching X11).
+                dx = (float)[event scrollingDeltaX] * 10.0f;
+                dy = (float)[event scrollingDeltaY] * 10.0f;
+            }
+            // Compensate macOS Natural Scrolling so pushing fingers up zooms in (+dy), matching
+            // pinch-out and mouse wheel forward across Linux/Windows.
+            if ([event isDirectionInvertedFromDevice])
+            {
+                dx = -dx;
+                dy = -dy;
+            }
+            if (dx > 30.0f) dx = 30.0f;
+            if (dx < -30.0f) dx = -30.0f;
+            if (dy > 30.0f) dy = 30.0f;
+            if (dy < -30.0f) dy = -30.0f;
+
+            if ((dx != 0.0f || dy != 0.0f) && m_internalData->m_wheelCallback)
+            {
+                handledEvent = true;
+                (*m_internalData->m_wheelCallback)(dx, dy);
+            }
+        }
+
+        if ([event type] == MyNSEventTypeMagnify)
+        {
+            // Trackpad pinch-to-zoom: positive magnification = spread fingers = zoom in (+dy).
+            float dy = (float)[event magnification] * 60.0f;
+            if (dy > 30.0f) dy = 30.0f;
+            if (dy < -30.0f) dy = -30.0f;
+            if (dy != 0.0f && m_internalData->m_wheelCallback)
+            {
+                handledEvent = true;
+                (*m_internalData->m_wheelCallback)(0.0f, dy);
+            }
         }
 
 

@@ -431,8 +431,13 @@ TinyPathTracerPanel::TinyPathTracerPanel(TinyOpenGL3App& app) : state_(std::make
     if (s->alive && s->context) {
       State::Use use(s->context);
       if (s->captures_mouse()) {
-        ImGui::GetIO().AddMouseWheelEvent(dx > 0.f ? 1.f : (dx < 0.f ? -1.f : 0.f),
-                                          dy > 0.f ? 1.f : (dy < 0.f ? -1.f : 0.f));
+        auto wheel_steps = [](float v) -> float {
+          if (v == 0.f) return 0.f;
+          const float scaled = (std::fabs(v) >= 50.f) ? (v * 0.01f) : (v * 0.1f);
+          return std::clamp(scaled, -3.f, 3.f);
+        };
+        const float sx = wheel_steps(dx), sy = wheel_steps(dy);
+        if (sx != 0.f || sy != 0.f) ImGui::GetIO().AddMouseWheelEvent(sx, sy);
         return;
       }
     }

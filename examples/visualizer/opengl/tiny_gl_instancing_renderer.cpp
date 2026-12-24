@@ -720,6 +720,17 @@ void TinyGLInstancingRenderer::write_single_instance_transform_to_gpu(
 }
 
 void TinyGLInstancingRenderer::write_transforms() {
+#ifdef __APPLE__
+  // While the Metal path tracer is active on macOS, it reads directly from the CPU shadow
+  // instance arrays (m_instance_*_ptr). Defer the OpenGL VBO upload + glFlush() until we
+  // switch back to OpenGL rasterization.
+  if (m_pathTracing) {
+    m_glTransformsDirty = true;
+    ++m_data->m_instanceVersion;
+    return;
+  }
+  m_glTransformsDirty = false;
+#endif
   { assert(glGetError() == GL_NO_ERROR); }
   { glBindBuffer(GL_ARRAY_BUFFER, m_data->m_vbo); }
 
@@ -1856,6 +1867,9 @@ void TinyGLInstancingRenderer::render_scene() {
     if (get_path_tracer().render(*this)) return;
     m_pathTracing = false;  // it failed and said why: rasterize from now on
   }
+#ifdef __APPLE__
+  if (m_glTransformsDirty) write_transforms();
+#endif
 
   std::vector<TinyViewportTile> tiles;
   
@@ -2379,6 +2393,9 @@ for (int tile = 0; tile< tiles.size();tile++)
     if (get_path_tracer().render_tiled(*this, tiles)) return;
     m_pathTracing = false;  // it failed and said why: rasterize from now on
   }
+#ifdef __APPLE__
+  if (!m_pathTracing && m_glTransformsDirty) write_transforms();
+#endif
   //	glEnable(GL_DEPTH_TEST);
 
   GLint dims[4];
@@ -3478,6 +3495,14 @@ void TinyGLInstancingRenderer::get_path_tracer_scene(TinyPathTracerScene& scene)
   scene.vertex_version = m_data->m_vertexVersion;
   scene.instance_version = m_data->m_instanceVersion;
   scene.total_instances = m_data->m_totalNumInstances;
+#ifdef __APPLE__
+  if (m_data->m_totalNumInstances > 0) {
+    scene.inst_pos = m_data->m_instance_positions_ptr.data();
+    scene.inst_orn = m_data->m_instance_quaternion_ptr.data();
+    scene.inst_color = m_data->m_instance_colors_ptr.data();
+    scene.inst_scale = m_data->m_instance_scale_ptr.data();
+  }
+#endif
   const TinyCamera* cam = get_active_camera();
   scene.up_axis = cam ? cam->get_camera_up_axis() : m_upAxis;
   for (int i = 0; i < 16; ++i) {

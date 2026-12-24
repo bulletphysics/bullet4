@@ -56,6 +56,7 @@ class TinyGLInstancingRenderer : public TinyShapeRenderer {
 
   TinyPathTracer* m_pathTracer{nullptr};
   bool m_pathTracing{false};
+  bool m_glTransformsDirty{false};
   int m_pathTracerDevice{0};
 
   struct InternalDataRenderer* m_data;

@@ -15,8 +15,13 @@ how many; by default one per physical core, defaultThreads()). Within a block:
     barrier opens. That is what CUDA guarantees, so a kernel that is correct there is correct here.
 Threads that have finished count as arrived, as on a GPU.
 */
-#if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
+#if defined(__APPLE__)
+#ifndef _XOPEN_SOURCE
 #define _XOPEN_SOURCE 700
+#endif
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
 #endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -29,6 +34,9 @@ Threads that have finished count as arrived, as on a GPU.
 #include <malloc.h>
 #else
 #include <sys/mman.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -349,7 +357,11 @@ Fiber* idleFiber(Executor& e)
 #else
 	const size_t page = (size_t)sysconf(_SC_PAGESIZE);
 	f->mapped = fiberStackBytes() + page;
+#ifdef MAP_ANONYMOUS
 	int mapFlags = MAP_PRIVATE | MAP_ANONYMOUS;
+#else
+	int mapFlags = MAP_PRIVATE | MAP_ANON;
+#endif
 #ifdef MAP_NORESERVE
 	mapFlags |= MAP_NORESERVE;
 #endif
@@ -1385,6 +1397,19 @@ cudaError_t cudaMemGetInfo(size_t* free, size_t* total)
 	{
 		*total = (size_t)status.ullTotalPhys;
 		*free = (size_t)status.ullAvailPhys;
+	}
+	else
+	{
+		*total = *free = 0;
+	}
+#elif defined(__APPLE__)
+	unsigned long long mem = 0;
+	size_t len = sizeof(mem);
+	int mib[2] = {CTL_HW, HW_MEMSIZE};
+	if (sysctl(mib, 2, &mem, &len, nullptr, 0) == 0)
+	{
+		*total = (size_t)mem;
+		*free = *total;
 	}
 	else
 	{

@@ -435,6 +435,14 @@ B4_CUDA_DEV unsigned int atomic_cmpxchg(unsigned int* p, unsigned int cmp, unsig
 #include "bullet4/common/shared/platform_definitions.h"
 #endif
 
+#if defined(__cplusplus) && !defined(__CUDACC__) && !defined(__global)
+#include <cstddef>
+#if defined(_LIBCPP_VERSION)
+// Parse libc++'s locale::__global() before defining the legacy OpenCL __global macro.
+#include <locale>
+#endif
+#endif
+
 #ifndef __global
 #define __global
 #endif

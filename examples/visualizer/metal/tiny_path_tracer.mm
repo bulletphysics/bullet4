@@ -7,6 +7,7 @@
 // Silicon unified memory for zero-staging host/OpenGL interop.
 
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 
 #include "../cuda/tiny_path_tracer.h"
@@ -176,9 +177,19 @@ struct TinyPathTracer::Impl {
   DeviceBuffer prim_boxes, keys[2], vals[2], hist, bounds;
   DeviceBuffer prev_pos, prev_orn, prev_scale;
   bool have_prev_instances{false};
+  bool tlas_built{false};
+  bool prev_instances_synced{false};
+  bool moving_cleared{false};
+  bool tri_lights_built{false};
 
   DeviceBuffer vbo_copy;
   DeviceBuffer output_rgba, output_depth;
+  struct CachedSurfaceTex {
+    void* surface{nullptr};
+    int w{0}, h{0};
+    id<MTLTexture> tex{nil};
+  };
+  CachedSurfaceTex io_color[2], io_depth[2];
   unsigned long long vertex_version{0}, instance_version{0};
   bool have_versions{false};
 
@@ -836,6 +847,10 @@ struct TinyPathTracer::Impl {
     upload(shapes_buf, shapes.data(), shapes.size() * sizeof(PtShape));
 
     have_prev_instances = false;
+    tlas_built = false;
+    prev_instances_synced = false;
+    moving_cleared = false;
+    tri_lights_built = false;
     rebuild_tri_lights();
     update_has_coat();
     reset();
@@ -1376,7 +1391,7 @@ struct TinyPathTracer::Impl {
     }
   }
 
-  PtScene prepare_scene(uint64_t base, long long inst_offset, bool refit_flag) {
+  PtScene prepare_scene(uint64_t base, long long inst_offset, bool refit_flag, bool instances_dirty) {
     PtScene scene{};
     scene.inst_shape = inst_shape.addr;
     scene.shapes = shapes_buf.addr;
@@ -1404,10 +1419,9 @@ struct TinyPathTracer::Impl {
     reserve_buf(prev_orn, std::max<size_t>(inst_bytes, 16), false);
     reserve_buf(prev_scale, std::max<size_t>(inst_bytes, 16), false);
     if (!have_prev_instances) {
-      copy_buf(prev_pos, 0, vbo_copy, size_t(inst_offset), inst_bytes);
-      copy_buf(prev_orn, 0, vbo_copy, size_t(inst_offset) + inst_bytes, inst_bytes);
-      copy_buf(prev_scale, 0, vbo_copy, size_t(inst_offset) + 3 * inst_bytes, inst_bytes);
+      copy_prev_instances(inst_offset);
       have_prev_instances = true;
+      prev_instances_synced = true;
     }
     scene.prev_pos = prev_pos.addr;
     scene.prev_orn = prev_orn.addr;
@@ -1420,27 +1434,40 @@ struct TinyPathTracer::Impl {
         refit_blas(scene.vertices);
       }
     }
-    if (num_instances > 0) build_tlas(scene);
+    const bool tlas_dirty = !tlas_built || instances_dirty || refit_flag;
+    if (num_instances > 0 && tlas_dirty) {
+      build_tlas(scene);
+      tlas_built = true;
+    }
     if (num_instances > 0 && track_moving) {
       reserve_buf(moving_buf, size_t(1024) * 13 * 4, false);
       reserve_buf(moving_count, 16, false);
-      memset8(moving_count, 0, 4);
-      PtMovingArgs margs{prim_boxes.addr, moving_buf.addr, moving_count.addr};
-      dispatch("pt_moving", num_instances, {bytes_arg(scene), bytes_arg(margs)});
+      if (instances_dirty) {
+        memset8(moving_count, 0, 4);
+        PtMovingArgs margs{prim_boxes.addr, moving_buf.addr, moving_count.addr};
+        dispatch("pt_moving", num_instances, {bytes_arg(scene), bytes_arg(margs)});
+        moving_cleared = false;
+      } else if (!moving_cleared) {
+        memset8(moving_count, 0, 4);
+        moving_cleared = true;
+      }
     }
     scene.tri_light_count = tri_light_count;
     scene.tri_lights = tri_lights.addr;
     scene.tri_light_cdf = tri_light_cdf.addr;
     if (tri_light_count > 0) {
-      PtTriLightsArgs tlargs{tri_light_ids.addr, tri_lights.addr, tri_light_count, 0};
-      dispatch("pt_tri_lights", tri_light_count, {bytes_arg(scene), bytes_arg(tlargs)});
-      PtCdfArgs cdfargs{tri_lights.addr, 0, tri_light_cdf.addr, tri_light_count, 0};
-      dispatch_blocks("pt_tri_light_cdf", 1, 1024, {bytes_arg(cdfargs)});
-      have_tile_cdf = tiles.active && tiles.subsets && tiles.count > 0;
-      if (have_tile_cdf) {
-        reserve_buf(tile_light_cdf, size_t(tiles.count) * tri_light_count * 4, false);
-        PtCdfArgs tcdfargs{tri_lights.addr, tile_vis_buf.addr, tile_light_cdf.addr, tri_light_count, tiles.words};
-        dispatch_blocks("pt_tile_light_cdf", unsigned(tiles.count), 1024, {bytes_arg(tcdfargs)});
+      if (!tri_lights_built || instances_dirty || refit_flag || tiles.active) {
+        PtTriLightsArgs tlargs{tri_light_ids.addr, tri_lights.addr, tri_light_count, 0};
+        dispatch("pt_tri_lights", tri_light_count, {bytes_arg(scene), bytes_arg(tlargs)});
+        PtCdfArgs cdfargs{tri_lights.addr, 0, tri_light_cdf.addr, tri_light_count, 0};
+        dispatch_blocks("pt_tri_light_cdf", 1, 1024, {bytes_arg(cdfargs)});
+        have_tile_cdf = tiles.active && tiles.subsets && tiles.count > 0;
+        if (have_tile_cdf) {
+          reserve_buf(tile_light_cdf, size_t(tiles.count) * tri_light_count * 4, false);
+          PtCdfArgs tcdfargs{tri_lights.addr, tile_vis_buf.addr, tile_light_cdf.addr, tri_light_count, tiles.words};
+          dispatch_blocks("pt_tile_light_cdf", unsigned(tiles.count), 1024, {bytes_arg(tcdfargs)});
+        }
+        tri_lights_built = true;
       }
     } else {
       have_tile_cdf = false;
@@ -1452,16 +1479,52 @@ struct TinyPathTracer::Impl {
     return scene;
   }
 
-  void finish_instances(long long inst_offset) {
+  void copy_prev_instances(long long inst_offset) {
     const size_t inst_bytes = size_t(num_instances) * 16;
-    copy_buf(prev_pos, 0, vbo_copy, size_t(inst_offset), inst_bytes);
-    copy_buf(prev_orn, 0, vbo_copy, size_t(inst_offset) + inst_bytes, inst_bytes);
-    copy_buf(prev_scale, 0, vbo_copy, size_t(inst_offset) + 3 * inst_bytes, inst_bytes);
+    if (inst_bytes == 0 || !vbo_copy.buf || !prev_pos.buf || !prev_orn.buf || !prev_scale.buf) return;
+    end_compute();
+    ensure_cmd();
+    id<MTLBlitCommandEncoder> blit = [cmd_buf blitCommandEncoder];
+    [blit copyFromBuffer:vbo_copy.buf sourceOffset:size_t(inst_offset) toBuffer:prev_pos.buf destinationOffset:0 size:inst_bytes];
+    [blit copyFromBuffer:vbo_copy.buf sourceOffset:size_t(inst_offset) + inst_bytes toBuffer:prev_orn.buf destinationOffset:0 size:inst_bytes];
+    [blit copyFromBuffer:vbo_copy.buf sourceOffset:size_t(inst_offset) + 3 * inst_bytes toBuffer:prev_scale.buf destinationOffset:0 size:inst_bytes];
+    [blit endEncoding];
+  }
+
+  void finish_instances(long long inst_offset, bool instances_dirty) {
+    if (!instances_dirty && prev_instances_synced) return;
+    copy_prev_instances(inst_offset);
+    prev_instances_synced = true;
+  }
+
+  id<MTLTexture> wrap_iosurface(CachedSurfaceTex (&cache)[2], void* surf, int width, int height, MTLPixelFormat fmt) {
+    if (!surf) return nil;
+    for (int k = 0; k < 2; ++k) {
+      if (cache[k].surface == surf && cache[k].w == width && cache[k].h == height && cache[k].tex) {
+        return cache[k].tex;
+      }
+    }
+    // Replace slot 0 if empty or mismatched dimensions, else slot 1 (2-entry LRU for double-buffered surfaces).
+    int slot = (!cache[0].tex || cache[0].w != width || cache[0].h != height) ? 0 : 1;
+    if (cache[0].w == width && cache[0].h == height && cache[1].w == width && cache[1].h == height &&
+        cache[0].tex && cache[1].tex) {
+      slot = 0;
+    }
+    MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                    width:NSUInteger(width)
+                                                                                   height:NSUInteger(height)
+                                                                                mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> tex = [mtl_device newTextureWithDescriptor:desc iosurface:(IOSurfaceRef)surf plane:0];
+    cache[slot] = CachedSurfaceTex{surf, width, height, tex};
+    return tex;
   }
 
   void render(const TinyPathTracerScene& sc, const int vp[4], const TinyPathTracer& settings,
               const std::vector<TinyViewportTile>* vt, TinyPathTracerInterop* io) {
     @autoreleasepool {
+      const auto t_start = std::chrono::steady_clock::now();
       init();
       wait_inflight();
       if (vp[2] <= 0 || vp[3] <= 0) return;
@@ -1499,7 +1562,14 @@ struct TinyPathTracer::Impl {
           io->read_vbo_range(sc.vbo, 0, size_t(used), dst);
         }
         if (instances_dirty && inst_bytes > 0) {
-          io->read_vbo_range(sc.vbo, size_t(sc.vertex_bytes), 4 * inst_bytes, dst + inst_offset);
+          if (sc.inst_pos && sc.inst_orn && sc.inst_color && sc.inst_scale) {
+            std::memcpy(dst + inst_offset + 0 * inst_bytes, sc.inst_pos, inst_bytes);
+            std::memcpy(dst + inst_offset + 1 * inst_bytes, sc.inst_orn, inst_bytes);
+            std::memcpy(dst + inst_offset + 2 * inst_bytes, sc.inst_color, inst_bytes);
+            std::memcpy(dst + inst_offset + 3 * inst_bytes, sc.inst_scale, inst_bytes);
+          } else {
+            io->read_vbo_range(sc.vbo, size_t(sc.vertex_bytes), 4 * inst_bytes, dst + inst_offset);
+          }
         }
       } else {
         if (vertices_dirty && used > 0 && sc.vertices) {
@@ -1514,22 +1584,68 @@ struct TinyPathTracer::Impl {
       have_versions = true;
 
       hash_scene(vbo_copy.addr, used, inst_offset, inst_bytes, vertices_dirty, instances_dirty);
-      PtScene scene = prepare_scene(vbo_copy.addr, inst_offset, vertices_dirty);
+      PtScene scene = prepare_scene(vbo_copy.addr, inst_offset, vertices_dirty, instances_dirty);
       trace(scene, sc, width, height, vp[2], vp[3], settings.tonemap, settings.exposure, settings.denoise,
             settings.firefly_clamp, settings);
-      finish_instances(inst_offset);
+      finish_instances(inst_offset, instances_dirty);
 
       const size_t pixel_bytes = size_t(out_w) * out_h * 4;
-      reserve_buf(output_rgba, pixel_bytes, true);
       if (io) {
-        reserve_buf(output_depth, pixel_bytes, true);
-        io->present(out_w, out_h, [this](const unsigned*& rgba_cpu, const float*& depth_cpu) {
-          composite(output_rgba.addr, output_depth.addr);
-          commit(true);
-          rgba_cpu = static_cast<const unsigned*>(output_rgba.contents());
-          depth_cpu = static_cast<const float*>(output_depth.contents());
-        });
+        io->present(out_w, out_h,
+                    [this, pixel_bytes](void* color_surface, void* depth_surface, bool& used_iosurface,
+                                        const unsigned*& rgba_cpu, const float*& depth_cpu) {
+                      id<MTLTexture> ctex =
+                          wrap_iosurface(io_color, color_surface, out_w, out_h, MTLPixelFormatBGRA8Unorm);
+                      id<MTLTexture> dtex =
+                          wrap_iosurface(io_depth, depth_surface, out_w, out_h, MTLPixelFormatR32Float);
+                      if (ctex && dtex) {
+                        reserve_buf(output_rgba, pixel_bytes, false);
+                        reserve_buf(output_depth, pixel_bytes, false);
+                        composite(output_rgba.addr, output_depth.addr);
+                        end_compute();
+                        ensure_cmd();
+                        id<MTLBlitCommandEncoder> blit = [cmd_buf blitCommandEncoder];
+                        const NSUInteger bpr = NSUInteger(out_w) * 4;
+                        const NSUInteger bpi = bpr * NSUInteger(out_h);
+                        const MTLSize sz = MTLSizeMake(NSUInteger(out_w), NSUInteger(out_h), 1);
+                        [blit copyFromBuffer:output_rgba.buf
+                                sourceOffset:0
+                           sourceBytesPerRow:bpr
+                         sourceBytesPerImage:bpi
+                                  sourceSize:sz
+                                   toTexture:ctex
+                            destinationSlice:0
+                            destinationLevel:0
+                           destinationOrigin:MTLOriginMake(0, 0, 0)];
+                        [blit copyFromBuffer:output_depth.buf
+                                sourceOffset:0
+                           sourceBytesPerRow:bpr
+                         sourceBytesPerImage:bpi
+                                  sourceSize:sz
+                                   toTexture:dtex
+                            destinationSlice:0
+                            destinationLevel:0
+                           destinationOrigin:MTLOriginMake(0, 0, 0)];
+                        [blit endEncoding];
+                        commit(true);
+                        used_iosurface = true;
+                        rgba_cpu = nullptr;
+                        depth_cpu = nullptr;
+                      } else {
+                        reserve_buf(output_rgba, pixel_bytes, true);
+                        reserve_buf(output_depth, pixel_bytes, true);
+                        composite(output_rgba.addr, output_depth.addr);
+                        commit(true);
+                        used_iosurface = false;
+                        rgba_cpu = static_cast<const unsigned*>(output_rgba.contents());
+                        depth_cpu = static_cast<const float*>(output_depth.contents());
+                      }
+                    });
+        if (last_gpu_ms <= 0.f) {
+          last_gpu_ms = float(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count());
+        }
       } else {
+        reserve_buf(output_rgba, pixel_bytes, true);
         composite(output_rgba.addr, 0);
         commit(false);
       }
@@ -1539,11 +1655,19 @@ struct TinyPathTracer::Impl {
 
   std::vector<unsigned char> read_pixels(TinyPathTracerInterop* /*io*/) {
     std::vector<unsigned char> out;
-    if (!rendered || failed || !output_rgba.contents()) return out;
+    if (!rendered || failed || !output_rgba.buf) return out;
     synchronize();
     const size_t total = size_t(out_w) * out_h * 4;
-    out.resize(total);
+    DeviceBuffer staging;
     const unsigned char* bottom_up = static_cast<const unsigned char*>(output_rgba.contents());
+    if (!bottom_up) {
+      staging.reserve(mtl_device, total, true);
+      copy_buf(staging, 0, output_rgba, 0, total);
+      commit(true);
+      bottom_up = static_cast<const unsigned char*>(staging.contents());
+    }
+    if (!bottom_up) return out;
+    out.resize(total);
     const size_t row = size_t(out_w) * 4;
     for (int y = 0; y < out_h; ++y) {
       std::memcpy(&out[size_t(y) * row], &bottom_up[size_t(out_h - 1 - y) * row], row);

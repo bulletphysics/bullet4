@@ -331,7 +331,11 @@ struct CameraControls
 			}
 			else if (gesture == Gesture::Zoom) dolly(std::exp(-(dx + dy) * .005f));
 		});
-		window.set_wheel_callback2([this](float, float dy) { dolly(dy > 0 ? 1 / 1.1f : 1.1f); });
+		window.set_wheel_callback2([this](float, float dy) {
+			if (dy == 0.f) return;
+			const float steps = std::clamp((std::fabs(dy) >= 50.f) ? (dy * 0.01f) : (dy * 0.1f), -3.f, 3.f);
+			dolly(std::pow(1.1f, -steps));
+		});
 	}
 
 	~CameraControls()

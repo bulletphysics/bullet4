@@ -668,7 +668,11 @@ public:
 		m_traceScale = opts.traceScale;
 		m_autoScale = opts.autoScale && opts.traceScale >= 1.f;
 		m_targetFps = std::max(1.f, opts.targetFps);
+#ifdef __APPLE__
+		m_minScale = std::clamp(std::min(opts.minTraceScale, 0.25f), 0.1f, 1.f);
+#else
 		m_minScale = std::clamp(opts.minTraceScale, 0.1f, 1.f);
+#endif
 		if (m_headless) return true;
 
 		int windowType = 0;
@@ -1072,7 +1076,11 @@ public:
 			m_scene.ptWasUsed = true;
 			m_app->m_renderer->get_path_tracer().scale = m_traceScale;
 		}
+#ifdef __APPLE__
+		m_gpuSkip = 2;  // Metal waits synchronously for its command buffer, so gpu_ms() is fresh immediately
+#else
 		m_gpuSkip = 4;
+#endif
 		m_gpuN = 0;
 		m_gpuSum = 0.f;
 		m_gpuUpCooldown = 0;
@@ -1117,7 +1125,11 @@ public:
 		s = std::clamp(std::floor(s * 20.f + 0.01f) / 20.f, m_minScale, 1.f);
 		if (s == scale) return;
 		scale = s;
+#ifdef __APPLE__
+		m_gpuSkip = 2;  // Metal gpu_ms() reflects the current frame directly
+#else
 		m_gpuSkip = 12;  // (gpu_ms is a few frames old)
+#endif
 	}
 
 	void drawPathTracerSettingsGui() override
@@ -1200,7 +1212,8 @@ private:
 		if (TinyCamera* cam = m_app->m_renderer->get_active_camera())
 		{
 			const float minDist = std::max(0.015f, m_scene.nearPlane * 3.f);
-			cam->set_camera_distance(std::max(minDist, cam->get_camera_distance() * factor));
+			const float maxDist = std::max(500.f, m_scene.farPlane * 0.9f);
+			cam->set_camera_distance(std::clamp(cam->get_camera_distance() * factor, minDist, maxDist));
 		}
 	}
 
@@ -1351,27 +1364,36 @@ private:
 		});
 
 		w->set_wheel_callback2([this](float dx, float dy) {
+			// Normalize platform wheel scales to notch units: X11=10, Win32=6, macOS=10 (or fractional trackpad),
+			// Wayland=100.
+			auto wheelSteps = [](float v) -> float {
+				if (v == 0.f) return 0.f;
+				const float s = (std::fabs(v) >= 50.f) ? (v * 0.01f) : (v * 0.1f);
+				return std::clamp(s, -3.f, 3.f);
+			};
+			const float sx = wheelSteps(dx);
+			const float sy = wheelSteps(dy);
 			if (m_imguiCtx)
 			{
 				ImGui::SetCurrentContext(m_imguiCtx);
 				ImGuiIO& io = ImGui::GetIO();
 				if (io.WantCaptureMouse)
 				{
-					io.AddMouseWheelEvent(dx > 0.f ? 1.f : (dx < 0.f ? -1.f : 0.f),
-										  dy > 0.f ? 1.f : (dy < 0.f ? -1.f : 0.f));
+					if (sx != 0.f || sy != 0.f) io.AddMouseWheelEvent(sx, sy);
 					return;
 				}
 			}
+			if (sy == 0.f) return;
 			if (m_gesture == Gesture::Pick)
 			{
-				m_pickDist = std::max(0.05f, m_pickDist * (dy > 0.f ? 1.08f : 1.f / 1.08f));
+				m_pickDist = std::max(0.05f, m_pickDist * std::pow(1.08f, sy));
 				m_dragPending = true;
 				m_dragX = m_mouseX;
 				m_dragY = m_mouseY;
 			}
 			else
 			{
-				dolly(dy > 0.f ? 1.f / 1.12f : 1.12f);
+				dolly(std::pow(1.12f, -sy));
 			}
 		});
 	}

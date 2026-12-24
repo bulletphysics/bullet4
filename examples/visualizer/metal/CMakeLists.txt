@@ -31,4 +31,5 @@ target_include_directories(metal_tinypathtracer
 target_link_libraries(metal_tinypathtracer PUBLIC
   Threads::Threads
   "-framework Metal"
-  "-framework Foundation")
+  "-framework Foundation"
+  "-framework IOSurface")

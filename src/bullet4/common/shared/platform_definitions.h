@@ -10,6 +10,13 @@ struct MyTest
 };
 
 #ifdef __cplusplus
+#if !defined(__CUDACC__)
+#include <cstddef>
+#if defined(_LIBCPP_VERSION)
+// Parse libc++'s locale::__global() before defining the legacy OpenCL __global macro.
+#include <locale>
+#endif
+#endif
 //#define b4_ConstArray(a) const b4_AlignedObjectArray<a>&
 #define b4_ConstArray(a) const a *
 #define b4_AtomicInc(a) ((*a)++)

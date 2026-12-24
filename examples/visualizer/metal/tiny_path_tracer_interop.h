@@ -14,9 +14,12 @@
 // On Apple Silicon unified memory, shared MTLBuffers expose a direct CPU pointer
 // so OpenGL buffers/textures can be copied cleanly without extra staging.
 struct TinyPathTracerInterop {
-  // Composite callback: traces pt_composite into shared RGBA8 & R32F output
-  // buffers, waits for Metal completion, and returns CPU pointers to them.
-  using Composite = std::function<void(const unsigned*& out_rgba, const float*& out_depth)>;
+  // Composite callback: runs pt_composite. When color_surface / depth_surface (IOSurfaceRef
+  // passed as void*) are provided, Metal blits directly into those GPU-shared IOSurface
+  // textures (zero CPU upload) and sets used_iosurface = true; otherwise it fills CPU-readable
+  // buffers and sets out_rgba / out_depth.
+  using Composite = std::function<void(void* color_surface, void* depth_surface, bool& used_iosurface,
+                                       const unsigned*& out_rgba, const float*& out_depth)>;
 
   virtual ~TinyPathTracerInterop() = default;
   virtual void read_indices(unsigned buffer, std::vector<int>& indices) = 0;
