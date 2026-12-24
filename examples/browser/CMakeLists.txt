@@ -135,13 +135,111 @@ if(TARGET mmp_ppo)
   target_link_libraries(b4_builtin_samples PUBLIC mmp_ppo)
   target_compile_definitions(b4_builtin_samples PRIVATE B4_HAVE_MMP_PPO=1)
 endif()
-# Let the browser discover explicitly built evaluators even in a custom build directory.
-if(TARGET wuji_eval)
-  target_compile_definitions(b4_builtin_samples PRIVATE B4_WUJI_EVAL_PATH="$<TARGET_FILE:wuji_eval>")
+if(NOT B4_CPU AND NOT EMSCRIPTEN AND TARGET mmp_sponge)
+  target_link_libraries(b4_builtin_samples PUBLIC mmp_sponge)
+  target_compile_definitions(b4_builtin_samples PRIVATE B4_HAVE_SPONGE_CUDA=1)
 endif()
-if(TARGET dex_eval)
-  target_compile_definitions(b4_builtin_samples PRIVATE B4_DEX_EVAL_PATH="$<TARGET_FILE:dex_eval>")
+if(NOT B4_CPU AND NOT EMSCRIPTEN AND TARGET mmp_ppo)
+  add_library(wuji_cuda_eval STATIC
+    "${_B4_WUJI_CORE}/cuda/hand_task.cu"
+    "${B4_EXAMPLES_ROOT}/cpp_rl/wuji_eval.cu")
+  set_target_properties(wuji_cuda_eval PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(wuji_cuda_eval PRIVATE "${_B4_WUJI_CORE}/cuda")
+  target_compile_definitions(wuji_cuda_eval PRIVATE WUJI_REDUCED_MANIFOLDS=1)
+  target_compile_options(wuji_cuda_eval PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -lineinfo --use_fast_math -diag-suppress 177>)
+  target_link_libraries(wuji_cuda_eval PUBLIC mmp_ppo)
+  target_link_libraries(b4_builtin_samples PUBLIC wuji_cuda_eval)
+  target_compile_definitions(b4_builtin_samples PRIVATE B4_HAVE_WUJI_CUDA=1)
+
+  set(_B4_MIMIC_CORE "${CMAKE_CURRENT_SOURCE_DIR}/samples/mimic_core")
+  add_library(mimic_cuda_eval STATIC
+    "${_B4_MIMIC_CORE}/mimic_step.cu"
+    "${_B4_MIMIC_CORE}/mimic_train.cu"
+    "${_B4_MIMIC_CORE}/mimic_view.cu")
+  set_target_properties(mimic_cuda_eval PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(mimic_cuda_eval PRIVATE "${_B4_MIMIC_CORE}")
+  target_compile_options(mimic_cuda_eval PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -lineinfo --use_fast_math -diag-suppress 177>)
+  target_link_libraries(mimic_cuda_eval PUBLIC mmp_ppo)
+  target_link_libraries(b4_builtin_samples PUBLIC mimic_cuda_eval)
+  target_compile_definitions(b4_builtin_samples PRIVATE B4_HAVE_MIMIC_CUDA=1)
 endif()
+
+# Statically linked NVIDIA Dex RL policy evaluator (both Mode 0 Guarded LSTM and Mode 1 Upright MLP).
+# Uses one single baked TDS source compiled in parallel parts for either CUDA (all GPUs, zero cubins)
+# or portable C++17 CPU (Windows MSVC, macOS, Linux CPU, WebAssembly) with zero .so/.dll files.
+set(_B4_DEX_CORE "${CMAKE_CURRENT_SOURCE_DIR}/samples/dex_core")
+set(_B4_DEX_SHARED_CU
+  "${_B4_DEX_CORE}/rand/task_rand.cu"
+  "${_B4_DEX_CORE}/upright/task_upright.cu"
+  "${_B4_DEX_CORE}/tds_parts/rand_p0.cu"
+  "${_B4_DEX_CORE}/tds_parts/rand_p1.cu"
+  "${_B4_DEX_CORE}/tds_parts/rand_p2.cu"
+  "${_B4_DEX_CORE}/tds_parts/rand_p3.cu"
+  "${_B4_DEX_CORE}/tds_parts/rand_p4.cu"
+  "${_B4_DEX_CORE}/tds_parts/rand_p5.cu"
+  "${_B4_DEX_CORE}/tds_parts/rand_p6.cu"
+  "${_B4_DEX_CORE}/tds_parts/rand_p7.cu"
+  "${_B4_DEX_CORE}/tds_parts/rand_p8.cu"
+  "${_B4_DEX_CORE}/tds_parts/rand_p10.cu"
+  "${_B4_DEX_CORE}/tds_parts/upright_p0.cu"
+  "${_B4_DEX_CORE}/tds_parts/upright_p1.cu"
+  "${_B4_DEX_CORE}/tds_parts/upright_p2.cu"
+  "${_B4_DEX_CORE}/tds_parts/upright_p3.cu"
+  "${_B4_DEX_CORE}/tds_parts/upright_p4.cu"
+  "${_B4_DEX_CORE}/tds_parts/upright_p5.cu"
+  "${_B4_DEX_CORE}/tds_parts/upright_p6.cu"
+  "${_B4_DEX_CORE}/tds_parts/upright_p7.cu"
+  "${_B4_DEX_CORE}/tds_parts/upright_p9.cu"
+)
+set_source_files_properties("${_B4_DEX_CORE}/rand/task_rand.cu" PROPERTIES INCLUDE_DIRECTORIES "${_B4_DEX_CORE}/rand")
+set_source_files_properties("${_B4_DEX_CORE}/upright/task_upright.cu" PROPERTIES INCLUDE_DIRECTORIES "${_B4_DEX_CORE}/upright")
+if(B4_CPU OR EMSCRIPTEN)
+  # Generate tiny .cpp wrappers so GCC, Clang, MSVC, Xcode, and Emscripten compile the shared .cu sources as C++17
+  # without compiler-specific -x c++ / /TP flags. file(CONFIGURE) preserves timestamps for clean incremental builds.
+  set(_B4_DEX_CPU_WRAPPERS "")
+  foreach(_dex_src IN LISTS _B4_DEX_SHARED_CU)
+    get_filename_component(_dex_name "${_dex_src}" NAME_WE)
+    set(_dex_wrap "${CMAKE_CURRENT_BINARY_DIR}/dex_cpu_wrappers/${_dex_name}.cpp")
+    file(CONFIGURE OUTPUT "${_dex_wrap}" CONTENT "#include \"${_dex_src}\"\n" @ONLY)
+    if(_dex_name STREQUAL "task_rand")
+      set_source_files_properties("${_dex_wrap}" PROPERTIES INCLUDE_DIRECTORIES "${_B4_DEX_CORE}/rand")
+    elseif(_dex_name STREQUAL "task_upright")
+      set_source_files_properties("${_dex_wrap}" PROPERTIES INCLUDE_DIRECTORIES "${_B4_DEX_CORE}/upright")
+    endif()
+    list(APPEND _B4_DEX_CPU_WRAPPERS "${_dex_wrap}")
+  endforeach()
+  add_library(dex_eval_core STATIC ${_B4_DEX_CPU_WRAPPERS} "${_B4_DEX_CORE}/dex_cpu_core.cpp")
+  set_target_properties(dex_eval_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_compile_features(dex_eval_core PUBLIC cxx_std_17)
+  target_include_directories(dex_eval_core PUBLIC "${_B4_DEX_CORE}" PRIVATE "${_B4_DEX_CORE}/common")
+  if(MSVC)
+    target_compile_options(dex_eval_core PRIVATE /O2 /bigobj /wd4068 /wd4100 /wd4189 /wd4244 /wd4305)
+  else()
+    target_compile_options(dex_eval_core PRIVATE -O2 -Wno-unused-function -Wno-unused-variable)
+    set_source_files_properties("${_B4_DEX_CORE}/dex_cpu_core.cpp" PROPERTIES COMPILE_OPTIONS "-O3")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      target_compile_options(dex_eval_core PRIVATE -Wno-self-assign-overloaded)
+    endif()
+  endif()
+  if(NOT EMSCRIPTEN)
+    find_package(Threads REQUIRED)
+    target_link_libraries(dex_eval_core PRIVATE Threads::Threads)
+  endif()
+else()
+  find_package(CUDAToolkit REQUIRED)
+  add_library(dex_eval_core STATIC ${_B4_DEX_SHARED_CU} "${_B4_DEX_CORE}/dex_cuda_eval.cu")
+  set_target_properties(dex_eval_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_compile_features(dex_eval_core PUBLIC cxx_std_17)
+  target_include_directories(dex_eval_core PUBLIC "${_B4_DEX_CORE}" PRIVATE "${_B4_DEX_CORE}/common")
+  target_compile_options(dex_eval_core PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -lineinfo --use_fast_math -diag-suppress 177>)
+  target_link_libraries(dex_eval_core PUBLIC CUDA::cudart CUDA::cublas)
+endif()
+target_link_libraries(b4_builtin_samples PUBLIC dex_eval_core)
+target_compile_definitions(b4_builtin_samples PRIVATE B4_HAVE_DEX_EVAL=1)
+
 if(B4_CPU)
   target_compile_definitions(b4_builtin_samples PRIVATE B4_CPU=1)
 endif()

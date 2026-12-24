@@ -10,15 +10,18 @@
 //   - Crisp white 17-bone stick-figure reference motion with a soft dark edge overlaid cleanly over
 //     the humanoid (ON by default, matching side_by_side.mp4) plus GPU 3D rods on huge grids (8x8..256x256).
 //   - Glossy light-blue Microduck marble floor (`addMarbleFloor(..., 4.0, 0.5, 2)`) & 45 deg FOV camera.
-//   - Primary CUDA path: loads `MMP_MimicKit/build/libmimic.so`, `assets/spinkick_tables.npz`, and
-//     `runs/p_full.npz` (trained in 22.9 s), runs the exact [1024, 512] ReLU policy + 240 Hz contact
-//     physics in a single CUDA graph with zero-copy CUDA-GL VBO sync (`syncBodiesFromGpu`) and
+//   - Primary CUDA path: statically links `mimic_cuda_eval` + `mmp_ppo`, loads `assets/spinkick_tables.npz`
+//     and `assets/spinkick_policy.npz` (or `runs/p_full.npz`), runs the exact [1024, 512] ReLU policy + 240 Hz
+//     contact physics in a single CUDA graph with zero-copy CUDA-GL VBO sync (`syncBodiesFromGpu`) and
 //     right-mouse 34x34 articulated mass-matrix drag (`mv_pick`/`mv_control`/`mv_release`).
-//   - Automatic CPU / offline / standalone fallback: plays back `spinkick_tables.npz` via exact CPU
-//     forward kinematics when present, or a procedural spin-kick fallback if assets are absent.
+//   - Cross-platform CPU path (`-DB4_CPU=ON`, macOS, Windows CPU, WebAssembly): statically links `b4_mimic_cpu_core.h`
+//     running the exact same 240 Hz articulated physics + [1024, 512] ReLU policy from `spinkick_policy.npz`.
 #include "b4_sample_common.h"
 #include "b4_download_ui.h"
 #include "b4_mimic_cpu_core.h"
+#ifdef B4_HAVE_MIMIC_CUDA
+#include "mimic_core/mimic_cuda_eval.h"
+#endif
 
 #include "imgui.h"
 
@@ -34,10 +37,6 @@
 #endif
 #include <cuda_gl_interop.h>
 #include <cuda_runtime.h>
-#endif
-
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
-#include <dlfcn.h>
 #endif
 
 #include <algorithm>
@@ -530,19 +529,6 @@ std::string findMimicKitRoot(const ExampleContext& ctx)
 		if (*home) cands.push_back(std::string(home) + "/dev/MMP_MimicKit");
 	cands.push_back("../MMP_MimicKit");
 	cands.push_back("../../MMP_MimicKit");
-	// Prefer a full local MMP_MimicKit checkout (with libmimic.so + trained checkpoint) over a
-	// cached motion-only pack so local CUDA policy evaluation is never shadowed by the cache.
-	for (const auto& c : cands)
-	{
-		std::error_code ec;
-		const fs::path root(c);
-		if (fs::exists(root / "assets" / "spinkick_tables.npz", ec) &&
-			fs::exists(root / "build" / "libmimic.so", ec) &&
-			fs::exists(root / "runs" / "p_full.npz", ec))
-		{
-			return fs::weakly_canonical(root, ec).string();
-		}
-	}
 	for (const auto& c : cands)
 	{
 		std::error_code ec;
@@ -665,38 +651,9 @@ inline void evalProceduralSpinKick(float phaseSec, CpuPoses& out)
 	evalStateToPoses(s, {0.f, 0.f, 0.f}, out);
 }
 
-// ---------------- Dynamic CUDA loader for MMP_MimicKit/build/libmimic.so ----------------
+// ---------------- Statically linked CUDA MimicKit evaluator ----------------
 
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
-
-struct MimicPpoConfigAbi
-{
-	int num_envs, num_steps_per_env, obs_actor_dim, obs_critic_dim, act_dim;
-	int num_actor_hidden, actor_hidden[7], num_critic_hidden, critic_hidden[7];
-	int epochs, minibatches, clipped_value, adaptive_lr, tf32, gemm_api, streams, epi, bf16, obs_norm_mode, std_mode;
-	float clip_param, gamma, lam, value_loss_coef, entropy_coef, learning_rate, max_grad_norm, desired_kl;
-	float std_min, std_max, obs_clip, min_lr, max_lr;
-};
-
-struct MimicPpoCurriculumAbi
-{
-	int imitation_mode;
-	const float* labels;
-	int labels_stride;
-	int critic_warmup_iters;
-	int lr_decay_iters;
-	float critic_lr;
-	float bounds_coef;
-	int ordered_minibatches;
-	double* value_moments;
-};
-
-struct MimicRewardCfgAbi
-{
-	float w_pose, w_vel, w_root, w_rootv, w_key;
-	float s_pose, s_vel, s_root, s_rootv, s_key;
-	float rot, angvel, w_torque, max_dist, fall;
-};
+#if defined(B4_HAVE_MIMIC_CUDA) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 
 struct MimicBodyAbi
 {
@@ -712,58 +669,8 @@ struct MimicNoteAbi
 	int world, part, frame, pad[3];
 };
 
-struct MimicLib
-{
-	void* dl = nullptr;
-	void* (*mt_create)(const MimicPpoConfigAbi*, const float*, const float*, const float*, const float*, int, int,
-					   const float*, unsigned, const MimicRewardCfgAbi*) = nullptr;
-	void* (*mt_ppo)(void*) = nullptr;
-	const void* (*mt_env)(void*) = nullptr;
-	void* (*mt_stream)(void*) = nullptr;
-	int (*mt_reset)(void*, unsigned, int, int) = nullptr;
-	int (*mt_capture)(void*, int, int, int) = nullptr;
-	int (*mt_run)(void*, int, int) = nullptr;
-	int (*mt_sync)(void*) = nullptr;
-	int (*mmp_ppo_num_params)(void*) = nullptr;
-	int (*mmp_ppo_layout)(void*, long long*) = nullptr;
-	int (*mmp_ppo_set_params)(void*, const float*) = nullptr;
-	int (*mmp_ppo_set_curriculum)(void*, const MimicPpoCurriculumAbi*) = nullptr;
-	int (*mmp_ppo_set_norm)(void*, const float*, const double*) = nullptr;
-	void* (*mv_create)(const void*, void*, int, int, float, int) = nullptr;
-	void (*mv_destroy)(void*) = nullptr;
-	const void* (*mv_bodies)(void*) = nullptr;
-	const float* (*mv_note)(void*) = nullptr;
-	int (*mv_focus)(void*) = nullptr;
-	int (*mv_start)(void*) = nullptr;
-	int (*mv_control)(void*, int, const float*, float, float, float) = nullptr;
-	int (*mv_draw)(void*, float, int, int, int) = nullptr;
-	float (*mv_pick)(void*, const float*, const float*) = nullptr;
-	void (*mv_release)(void*) = nullptr;
-
-	bool load(const std::string& soPath)
-	{
-		if (dl) return true;
-		dl = dlopen(soPath.c_str(), RTLD_NOW | RTLD_LOCAL);
-		if (!dl) return false;
-		auto sym = [&](auto& fn, const char* name) {
-			fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(dl, name));
-			return fn != nullptr;
-		};
-		return sym(mt_create, "mt_create") && sym(mt_ppo, "mt_ppo") && sym(mt_env, "mt_env") &&
-			   sym(mt_stream, "mt_stream") && sym(mt_reset, "mt_reset") && sym(mt_capture, "mt_capture") &&
-			   sym(mt_run, "mt_run") && sym(mt_sync, "mt_sync") && sym(mmp_ppo_num_params, "mmp_ppo_num_params") &&
-			   sym(mmp_ppo_layout, "mmp_ppo_layout") && sym(mmp_ppo_set_params, "mmp_ppo_set_params") &&
-			   sym(mmp_ppo_set_curriculum, "mmp_ppo_set_curriculum") && sym(mmp_ppo_set_norm, "mmp_ppo_set_norm") &&
-			   sym(mv_create, "mv_create") && sym(mv_destroy, "mv_destroy") && sym(mv_bodies, "mv_bodies") &&
-			   sym(mv_note, "mv_note") && sym(mv_focus, "mv_focus") && sym(mv_start, "mv_start") &&
-			   sym(mv_control, "mv_control") && sym(mv_draw, "mv_draw") && sym(mv_pick, "mv_pick") &&
-			   sym(mv_release, "mv_release");
-	}
-};
-
 struct MimicLiveSession
 {
-	MimicLib* lib = nullptr;
 	void* trainer = nullptr;
 	void* view = nullptr;
 	void* stream = nullptr;
@@ -782,8 +689,8 @@ struct MimicLiveSession
 	void start(unsigned seed = 12345u)
 	{
 		cudaSetDevice(cudaDevice);
-		lib->mt_reset(trainer, seed, 0, 1);
-		lib->mv_start(view);
+		mt_reset(trainer, seed, 0, 1);
+		mv_start(view);
 		frame = 0;
 		held = -1;
 		target[0] = target[1] = target[2] = 0.f;
@@ -792,15 +699,15 @@ struct MimicLiveSession
 	void step(float force = 1500.f, float rate = 15.f, float top = 7.f)
 	{
 		cudaSetDevice(cudaDevice);
-		lib->mv_control(view, held, target, force, rate, top);
-		lib->mt_run(trainer, graph, 1);
+		mv_control(view, held, target, force, rate, top);
+		mt_run(trainer, graph, 1);
 	}
 
 	void draw(float u, bool sticks, int stepped)
 	{
 		cudaSetDevice(cudaDevice);
 		++frame;
-		lib->mv_draw(view, u, sticks ? 1 : 0, frame, stepped);
+		mv_draw(view, u, sticks ? 1 : 0, frame, stepped);
 	}
 
 	float pick(Vec3 ro, Vec3 rd)
@@ -810,7 +717,7 @@ struct MimicLiveSession
 		if (len < 1e-8f) return -1.f;
 		const float o[3] = {ro.x, ro.y, ro.z};
 		const float d[3] = {rd.x / len, rd.y / len, rd.z / len};
-		const float t = lib->mv_pick(view, o, d);
+		const float t = mv_pick(view, o, d);
 		if (t > 0.f)
 		{
 			held = note->world;
@@ -837,31 +744,28 @@ struct MimicLiveSession
 	{
 		held = -1;
 		cudaSetDevice(cudaDevice);
-		lib->mv_release(view);
+		mv_release(view);
 	}
 };
 
 // Process-wide cache keyed by (root, side), identical to example_browser.py's LIVE dict
-// so restarts and example switches are instant without re-tuning CUTLASS or leaking GPU trainers.
+// so restarts and example switches are instant without re-allocating GPU trainers.
 MimicLiveSession* getOrCreateLiveSession(const std::string& root, int side)
 {
-	static MimicLib sLib;
 	static std::map<std::pair<std::string, int>, std::unique_ptr<MimicLiveSession>> sCache;
 	const auto key = std::make_pair(root, side);
 	auto it = sCache.find(key);
 	if (it != sCache.end()) return it->second.get();
 
-	const std::string soPath = root + "/build/libmimic.so";
 	const std::string tabPath = root + "/assets/spinkick_tables.npz";
-	const std::string polPath = root + "/runs/p_full.npz";
-	if (!sLib.load(soPath)) return nullptr;
-
 	std::map<std::string, NpyArray> tab, pol;
-	if (!loadNpzStored(tabPath, tab) || !loadNpzStored(polPath, pol)) return nullptr;
+	if (!loadNpzStored(tabPath, tab)) return nullptr;
+	if (!loadNpzStored(root + "/assets/spinkick_policy.npz", pol) && !loadNpzStored(root + "/runs/p_full.npz", pol))
+		return nullptr;
 	if (!tab.count("state") || !tab.count("ref") || !tab.count("pos") || !tab.count("tar") || !tab.count("nbin") ||
 		!tab.count("nsub") || !tab.count("delta"))
 		return nullptr;
-	if (!pol.count("norm") || !pol.count("count") || !pol.count("a0W") || !pol.count("c0W")) return nullptr;
+	if (!pol.count("norm") || !pol.count("count") || !pol.count("a0W")) return nullptr;
 
 	// Select the exact CUDA device driving the OpenGL context so CUDA-GL zero-copy interop always works!
 	int cudaDev = 0;
@@ -877,7 +781,7 @@ MimicLiveSession* getOrCreateLiveSession(const std::string& root, int side)
 	}
 	cudaSetDevice(cudaDev);
 
-	// Discover actor / critic hidden widths from checkpoint weights
+	// Discover actor (and optional critic) hidden widths from checkpoint weights
 	std::vector<std::pair<const NpyArray*, const NpyArray*>> actorLayers, criticLayers;
 	for (int i = 0; i < 8; ++i)
 	{
@@ -888,10 +792,10 @@ MimicLiveSession* getOrCreateLiveSession(const std::string& root, int side)
 		const std::string cbk = "c" + std::to_string(i) + "b";
 		if (pol.count(cwk) && pol.count(cbk)) criticLayers.push_back({&pol[cwk], &pol[cbk]});
 	}
-	if (actorLayers.size() < 2 || criticLayers.size() < 2) return nullptr;
+	if (actorLayers.size() < 2) return nullptr;
 
 	const int k = side * side;
-	MimicPpoConfigAbi cfg{};
+	MmpPpoConfig cfg = mmp_ppo_config_default();
 	cfg.num_envs = std::max(256, k);
 	cfg.num_steps_per_env = 1;
 	cfg.obs_actor_dim = kObsDim;
@@ -900,20 +804,29 @@ MimicLiveSession* getOrCreateLiveSession(const std::string& root, int side)
 	cfg.num_actor_hidden = int(actorLayers.size()) - 1;
 	for (int i = 0; i < cfg.num_actor_hidden && i < 7; ++i)
 		cfg.actor_hidden[i] = int(actorLayers[size_t(i)].first->shape.back());
-	cfg.num_critic_hidden = int(criticLayers.size()) - 1;
-	for (int i = 0; i < cfg.num_critic_hidden && i < 7; ++i)
-		cfg.critic_hidden[i] = int(criticLayers[size_t(i)].first->shape.back());
+	if (criticLayers.size() >= 2)
+	{
+		cfg.num_critic_hidden = int(criticLayers.size()) - 1;
+		for (int i = 0; i < cfg.num_critic_hidden && i < 7; ++i)
+			cfg.critic_hidden[i] = int(criticLayers[size_t(i)].first->shape.back());
+	}
+	else
+	{
+		// Actor-only spinkick_policy.npz: use minimal zero-initialized critic for evaluation.
+		cfg.num_critic_hidden = 1;
+		cfg.critic_hidden[0] = 64;
+	}
 	cfg.epochs = 1;
 	cfg.minibatches = 1;
 	cfg.clipped_value = 0;
 	cfg.adaptive_lr = 0;
 	cfg.tf32 = 1;
-	cfg.gemm_api = 3;
-	cfg.streams = 3;
-	cfg.epi = 1;
-	cfg.bf16 = 1;
-	cfg.obs_norm_mode = 1;
-	cfg.std_mode = 0;
+	cfg.gemm_api = 1;
+	cfg.streams = 1;
+	cfg.epi = 0;
+	cfg.bf16 = 0;
+	cfg.obs_norm_mode = MMP_PPO_NORM_PER_ITER;
+	cfg.std_mode = MMP_PPO_STD_SCALAR;
 	cfg.clip_param = 0.2f;
 	cfg.gamma = 0.99f;
 	cfg.lam = 0.95f;
@@ -929,28 +842,28 @@ MimicLiveSession* getOrCreateLiveSession(const std::string& root, int side)
 	cfg.max_lr = 1e-3f;
 
 	// Exact MimicKit reward with max_dist=1e9, fall=0 (matches example_browser.py)
-	const MimicRewardCfgAbi rew{0.5f, 0.1f, 0.15f, 0.1f, 0.15f, 0.25f, 0.01f, 5.0f,
-								1.0f, 10.0f, 0.1f, 0.1f, 0.0f, 1e9f, 0.0f};
+	const MimicRewardCfg rew{0.5f, 0.1f, 0.15f, 0.1f, 0.15f, 0.25f, 0.01f, 5.0f,
+							 1.0f, 10.0f, 0.1f, 0.1f, 0.0f, 1e9f, 0.0f};
 	const int nbin = tab["nbin"].asScalarInt();
 	const int nsub = tab["nsub"].asScalarInt();
 	const float* delta = tab["delta"].f32();
 
-	void* trainer = sLib.mt_create(&cfg, tab["state"].f32(), tab["ref"].f32(), tab["pos"].f32(), tab["tar"].f32(), nbin,
-								   nsub, delta, 1u, &rew);
+	void* trainer = mt_create(&cfg, tab["state"].f32(), tab["ref"].f32(), tab["pos"].f32(), tab["tar"].f32(), nbin,
+							  nsub, delta, 1u, &rew);
 	if (!trainer) return nullptr;
 
-	void* ppo = sLib.mt_ppo(trainer);
-	MimicPpoCurriculumAbi cur{};
+	void* ppo = mt_ppo(trainer);
+	MmpPpoCurriculum cur = mmp_ppo_curriculum_default();
 	cur.labels_stride = 32;
 	cur.bounds_coef = 10.0f;
-	cur.ordered_minibatches = 2;
-	if (!sLib.mmp_ppo_set_curriculum(ppo, &cur)) return nullptr;
+	cur.ordered_minibatches = MMP_PPO_SHUFFLED;
+	if (!mmp_ppo_set_curriculum(ppo, &cur)) return nullptr;
 
-	// Pack actor & critic weights according to mmp_ppo_layout
-	const int nParams = sLib.mmp_ppo_num_params(ppo);
+	// Pack actor (and optional critic) weights according to mmp_ppo_layout
+	const int nParams = mmp_ppo_num_params(ppo);
 	long long offsets[32] = {};
-	const int nOff = sLib.mmp_ppo_layout(ppo, offsets);
-	if (nParams <= 0 || nOff < 2 * int(actorLayers.size() + criticLayers.size())) return nullptr;
+	const int nOff = mmp_ppo_layout(ppo, offsets);
+	if (nParams <= 0 || nOff < 2 * int(actorLayers.size())) return nullptr;
 	std::vector<float> flat(static_cast<size_t>(nParams), 0.f);
 	int q = 0;
 	auto packNet = [&](const auto& layers) {
@@ -966,32 +879,32 @@ MimicLiveSession* getOrCreateLiveSession(const std::string& root, int side)
 		}
 	};
 	packNet(actorLayers);
-	packNet(criticLayers);
-	if (!sLib.mmp_ppo_set_params(ppo, flat.data())) return nullptr;
+	if (criticLayers.size() >= 2) packNet(criticLayers);
+	if (!mmp_ppo_set_params(ppo, flat.data())) return nullptr;
 
 	const double normCount = pol["count"].asScalarDouble();
-	if (!sLib.mmp_ppo_set_norm(ppo, pol["norm"].f32(), &normCount)) return nullptr;
-	if (sLib.mt_reset(trainer, 1u, 1, 0) != 0) return nullptr;
+	if (!mmp_ppo_set_norm(ppo, pol["norm"].f32(), &normCount)) return nullptr;
+	if (mt_reset(trainer, 1u, 1, 0) != 0) return nullptr;
 
-	// Capture deterministic eval step graph with full contact model (kind=1, lod=3, iters=1)
-	const int graph = sLib.mt_capture(trainer, 1, 3, 1);
+	// Warm up cuBLASLt plans outside capture, then capture deterministic eval step graph (kind=1, lod=3, iters=1)
+	if (!mt_eager_eval(trainer, 3)) return nullptr;
+	const int graph = mt_capture(trainer, 1, 3, 1);
 	if (graph < 0) return nullptr;
 
-	void* stream = sLib.mt_stream(trainer);
-	void* view = sLib.mv_create(sLib.mt_env(trainer), stream, k, side, kSpacing, 1);
+	void* stream = mt_stream(trainer);
+	void* view = mv_create(mt_env(trainer), stream, k, side, kSpacing, 1);
 	if (!view) return nullptr;
 
 	auto sess = std::make_unique<MimicLiveSession>();
-	sess->lib = &sLib;
 	sess->trainer = trainer;
 	sess->view = view;
 	sess->stream = stream;
-	sess->bodies = sLib.mv_bodies(view);
-	sess->note = reinterpret_cast<const MimicNoteAbi*>(sLib.mv_note(view));
+	sess->bodies = mv_bodies(view);
+	sess->note = reinterpret_cast<const MimicNoteAbi*>(mv_note(view));
 	sess->graph = graph;
 	sess->side = side;
 	sess->k = k;
-	sess->focus = sLib.mv_focus(view);
+	sess->focus = mv_focus(view);
 	sess->cudaDevice = cudaDev;
 	const float speedScale = float(30 * 2 * nsub) / float(std::max(1, nbin));
 	sess->meanVel = {delta[0] * speedScale, delta[1] * speedScale, 0.f};
@@ -1132,9 +1045,9 @@ public:
 			return;
 		}
 
-		// Try native CUDA libmimic.so session (skipped only in headless offline CTest or CPU builds)
+		// Use statically linked CUDA mimic_cuda_eval + mmp_ppo (skipped in headless offline CTest or CPU builds)
 		m_gpuActive = false;
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
+#if defined(B4_HAVE_MIMIC_CUDA) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 		m_live = nullptr;
 		if (!ctx.offline && !m_rootDir.empty())
 		{
@@ -1255,13 +1168,13 @@ public:
 		m_center = {cxy, cxy, 1.0f};
 		m_meanVel = {0.f, 0.f, 0.f};
 
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
+#if defined(B4_HAVE_MIMIC_CUDA) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 		if (m_gpuActive && m_live)
 		{
 			m_live->start(12345u);
 			m_live->step(1500.f);
 			m_live->draw(0.f, m_sticks, 1);
-			m_live->lib->mt_sync(m_live->trainer);
+			mt_sync(m_live->trainer);
 			m_focus = m_live->focus;
 			m_meanVel = m_live->meanVel;
 			syncFromGpu(scene);
@@ -1314,7 +1227,7 @@ public:
 		int n = 0;
 		const float dragForce = p.getFloat("Drag force", 1500.f);
 
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
+#if defined(B4_HAVE_MIMIC_CUDA) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 		if (m_gpuActive && m_live)
 		{
 			while (m_acc >= 1.f)
@@ -1403,8 +1316,8 @@ public:
 		ImGui::Separator();
 		if (m_gpuActive)
 		{
-			ImGui::TextColored(ImVec4(0.32f, 0.88f, 0.56f, 1.0f), "Live CUDA PPO [1024, 512] | 240 Hz");
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
+			ImGui::TextColored(ImVec4(0.32f, 0.88f, 0.56f, 1.0f), "Live CUDA PPO [1024, 512] (static) | 240 Hz");
+#if defined(B4_HAVE_MIMIC_CUDA) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 			if (m_live)
 				ImGui::Text("Tracking error: %.1f cm | Sync: %s", 100.f * m_live->note->error,
 							m_lastZeroCopy ? "Zero-copy VBO" : "GPU->CPU");
@@ -1427,7 +1340,7 @@ public:
 	{
 		m_assetFetcher.cancel();
 		if (ctx.scene) ctx.scene->clearOverlaySticks();
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
+#if defined(B4_HAVE_MIMIC_CUDA) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 		if (m_gpuActive && m_live) m_live->release();
 		if (m_bonesEvent)
 		{
@@ -1448,7 +1361,7 @@ public:
 	bool onPick(ExampleContext&, Vec3 ro, Vec3 rd, float& hitDist) override
 	{
 		if (m_waitingForAssets) return false;
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
+#if defined(B4_HAVE_MIMIC_CUDA) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 		if (m_gpuActive && m_live)
 		{
 			const float t = m_live->pick(ro, rd);
@@ -1507,7 +1420,7 @@ public:
 
 	void onDrag(ExampleContext&, Vec3 ro, Vec3 rd, float hitDist) override
 	{
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
+#if defined(B4_HAVE_MIMIC_CUDA) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 		if (m_gpuActive && m_live)
 		{
 			m_live->drag(ro, rd, hitDist);
@@ -1526,7 +1439,7 @@ public:
 
 	void onRelease(ExampleContext&) override
 	{
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
+#if defined(B4_HAVE_MIMIC_CUDA) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 		if (m_gpuActive && m_live) m_live->release();
 #endif
 		m_cpuHeldWorld = -1;
@@ -1543,7 +1456,7 @@ public:
 private:
 	V3 computeEyeTarget() const
 	{
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
+#if defined(B4_HAVE_MIMIC_CUDA) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 		if (m_gpuActive && m_live && m_side < 4)
 			return {m_live->note->focus[0], m_live->note->focus[1], 1.0f};
 #endif
@@ -1554,7 +1467,7 @@ private:
 	void updateStatus(ExampleContext& ctx) const
 	{
 		char buf[220];
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
+#if defined(B4_HAVE_MIMIC_CUDA) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 		if (m_gpuActive && m_live)
 		{
 			std::snprintf(buf, sizeof(buf), "%d humanoid%s | [1024, 512] (22.9 s) | %.1f s | err %.1f cm", m_k,
@@ -1576,7 +1489,7 @@ private:
 		ctx.statusText = buf;
 	}
 
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
+#if defined(B4_HAVE_MIMIC_CUDA) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 	void syncFromGpu(ExampleScene& scene)
 	{
 		if (!m_live) return;
@@ -1895,7 +1808,7 @@ private:
 	std::vector<int> m_partInst;
 	std::vector<int> m_rodInst;
 
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
+#if defined(B4_HAVE_MIMIC_CUDA) && !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 	MimicLiveSession* m_live = nullptr;
 	std::vector<MimicBodyAbi> m_hostBodies;
 	MimicBodyAbi* m_pinnedBones = nullptr;

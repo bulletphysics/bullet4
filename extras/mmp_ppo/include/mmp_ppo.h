@@ -116,8 +116,19 @@ void mmp_ppo_destroy(void* h);
 // Configure optional curriculum / distillation / regularization hooks (call before graph capture).
 int mmp_ppo_set_curriculum(void* h, const MmpPpoCurriculum* cur);
 
+typedef enum MmpPpoActivation {
+  MMP_PPO_ACT_ELU = 0,
+  MMP_PPO_ACT_RELU = 1
+} MmpPpoActivation;
+
 // Evaluation / inference mode toggles: deterministic=1 outputs means without noise; update_norm=0 freezes normalizers.
 int mmp_ppo_set_mode(void* h, int deterministic, int update_norm);
+
+// Select hidden-layer activation at runtime (MMP_PPO_ACT_ELU or MMP_PPO_ACT_RELU).
+// Call right after mmp_ppo_create_cfg, before mmp_ppo_set_curriculum / mmp_ppo_set_amp / graph capture.
+// Returns 0 if a runtime switch would disable BF16 after direct minibatches or AMP are already set up
+// (link mmp_ppo_relu when BF16/CUTLASS ReLU is needed).
+int mmp_ppo_set_activation(void* h, int activation);
 
 // Multi-GPU NCCL helpers (NCCL is loaded at run time: dlopen on Linux, LoadLibrary on Windows; single-GPU runs need no NCCL).
 int mmp_ppo_nccl_unique_id(const char* nccl_lib, char* id128);

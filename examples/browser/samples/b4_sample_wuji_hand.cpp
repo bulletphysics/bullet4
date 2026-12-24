@@ -4,19 +4,20 @@
 // b4_sample_wuji_hand.cpp: Wuji Hand 2 In-Hand Cube Reorientation (close C++ port of metamorphysics/examples/python/wuji_hand.py).
 //
 // Primary CUDA path (1:1 with wuji_hand.py):
-//   - Dynamically loads `libwuji_eval.so` (`wuji_eval_create/step/sync/stats/write_vbo/read_transforms/destroy`)
+//   - Statically links `wuji_cuda_eval` (`wuji_eval_create/step/sync/stats/write_vbo/read_transforms/destroy`)
 //     and reads `docs/wuji/wuji_data.json` + `wuji_data.bin` + `docs/wuji/assets/{meshes.json,meshes.bin,die_red.png,die_blue.png}`.
-//   - Simulates 1..16,384 parallel Wuji Hand 2 environments on GPU via the pre-trained RL policy (`libmmp_ppo` BF16/TF32)
+//   - Simulates 1..16,384 parallel Wuji Hand 2 environments on GPU via the pre-trained RL policy (`mmp_ppo` BF16/TF32)
 //     at 50 Hz policy / 200 Hz physics and renders up to 256 hands in a grid (SPACING_X=0.30 m, SPACING_Y=0.24 m),
 //     writing GPU forward-kinematics transforms directly into the mapped CUDA-OpenGL instance VBO (zero host readback).
 //
-// Automatic fallback path (CPU -DB4_CPU=ON, WebAssembly, offline CTest, or standalone bullet4 without libwuji_eval.so):
-//   - Simulates a 20-DOF fixed-base articulated Wuji Hand 2 in Bullet 4's native Featherstone ABA (`b4_GpuArticulationsCUDA`)
-//     with either the exact 33-link model / 27 convex hulls / STL meshes (if docs/wuji is present) or a stylized 5-finger
-//     articulated hand + procedural 6-face pip red/blue dice, with interactive right-drag picking on the cube.
+// Cross-platform CPU path (`-DB4_CPU=ON`, macOS, Windows CPU, WebAssembly):
+//   - Statically links `wuji_cpu_core` running the exact same baked TDS dynamics and pre-trained RL policy from `wuji_data.bin`.
 #include "b4_sample_common.h"
 #include "b4_download_ui.h"
 #include "wuji_core/wuji_core.h"
+#ifdef B4_HAVE_WUJI_CUDA
+#include "wuji_core/wuji_cuda_eval.h"
+#endif
 
 #include "imgui.h"
 #include "bullet4/rigidbody/gpu_articulations_cuda.h"
@@ -27,15 +28,6 @@
 
 #if !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 #include <cuda_runtime.h>
-#endif
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#elif !defined(__EMSCRIPTEN__)
-#include <dlfcn.h>
 #endif
 
 #include <algorithm>
@@ -412,107 +404,6 @@ int loadPngTexture(ExampleScene& scene, const std::string& path, Vec3 fallbackCo
 	return scene.registerTexture(rgb.data(), 128, 128, true);
 }
 
-// Dynamic loader for Bullet 4's libwuji_eval.so (exact wuji_hand.py C ABI, zero compile-time coupling).
-struct WujiEvalLib
-{
-	using CreateFn = void* (*)(int, int, unsigned int, int, const char*, const long long*);
-	using StepFn = int (*)(void*, int);
-	using SyncFn = int (*)(void*);
-	using StatsFn = int (*)(void*, double*);
-	using WriteVboFn = int (*)(void*, int, int, int, float, float, const int*, int, int, uint64_t, uint64_t);
-	using ReadXformsFn = int (*)(void*, int, int, int, float, float, const int*, int, float*, float*);
-	using SetPickFn = int (*)(void*, int, const float*, const float*, float, float, float);
-	using ClearPickFn = int (*)(void*);
-	using ReadCubesFn = int (*)(void*, int, int, int, float, float, float*, float*);
-	using GetPickAnchorFn = int (*)(void*, int, int, int, float, float, const float*, float*);
-	using DestroyFn = void (*)(void*);
-
-	void* mod = nullptr;
-	std::string loadedPath;
-	CreateFn create = nullptr;
-	StepFn step = nullptr;
-	SyncFn sync = nullptr;
-	StatsFn stats = nullptr;
-	WriteVboFn write_vbo = nullptr;
-	ReadXformsFn read_transforms = nullptr;
-	SetPickFn set_pick = nullptr;
-	ClearPickFn clear_pick = nullptr;
-	ReadCubesFn read_cubes = nullptr;
-	GetPickAnchorFn get_pick_anchor = nullptr;
-	DestroyFn destroy = nullptr;
-
-	bool loaded() const { return mod != nullptr && create && step && sync && stats && write_vbo && read_transforms && destroy; }
-	bool supportsPick() const { return set_pick && clear_pick && read_cubes; }
-
-	bool load(const std::string& path)
-	{
-		unload();
-#if defined(__EMSCRIPTEN__)
-		(void)path;
-		return false;
-#else
-#if defined(_WIN32)
-		HMODULE h = LoadLibraryA(path.c_str());
-		if (!h) return false;
-		mod = h;
-		auto sym = [&](const char* n) { return reinterpret_cast<void*>(GetProcAddress(h, n)); };
-#else
-		int flags = RTLD_NOW | RTLD_LOCAL;
-#ifdef RTLD_DEEPBIND
-		// Keep the evaluator's PPO symbols separate from those of the host.
-		flags |= RTLD_DEEPBIND;
-#endif
-		void* h = dlopen(path.c_str(), flags);
-		if (!h) return false;
-		mod = h;
-		auto sym = [&](const char* n) { return dlsym(h, n); };
-#endif
-		create = reinterpret_cast<CreateFn>(sym("wuji_eval_create"));
-		step = reinterpret_cast<StepFn>(sym("wuji_eval_step"));
-		sync = reinterpret_cast<SyncFn>(sym("wuji_eval_sync"));
-		stats = reinterpret_cast<StatsFn>(sym("wuji_eval_stats"));
-		write_vbo = reinterpret_cast<WriteVboFn>(sym("wuji_eval_write_vbo"));
-		read_transforms = reinterpret_cast<ReadXformsFn>(sym("wuji_eval_read_transforms"));
-		set_pick = reinterpret_cast<SetPickFn>(sym("wuji_eval_set_pick"));
-		clear_pick = reinterpret_cast<ClearPickFn>(sym("wuji_eval_clear_pick"));
-		read_cubes = reinterpret_cast<ReadCubesFn>(sym("wuji_eval_read_cubes"));
-		get_pick_anchor = reinterpret_cast<GetPickAnchorFn>(sym("wuji_eval_get_pick_anchor"));
-		destroy = reinterpret_cast<DestroyFn>(sym("wuji_eval_destroy"));
-		if (!loaded())
-		{
-			unload();
-			return false;
-		}
-		loadedPath = path;
-		return true;
-#endif
-	}
-
-	void unload()
-	{
-#if defined(_WIN32)
-		if (mod) FreeLibrary(static_cast<HMODULE>(mod));
-#elif !defined(__EMSCRIPTEN__)
-		if (mod) dlclose(mod);
-#endif
-		mod = nullptr;
-		loadedPath.clear();
-		create = nullptr;
-		step = nullptr;
-		sync = nullptr;
-		stats = nullptr;
-		write_vbo = nullptr;
-		read_transforms = nullptr;
-		set_pick = nullptr;
-		clear_pick = nullptr;
-		read_cubes = nullptr;
-		get_pick_anchor = nullptr;
-		destroy = nullptr;
-	}
-
-	~WujiEvalLib() { unload(); }
-};
-
 Quat mat3ToQuat(const float R[9])
 {
 	const float tr = R[0] + R[4] + R[8];
@@ -602,8 +493,8 @@ public:
 			return;
 		}
 
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
-		if (!m_wujiLibPath.empty() && !m_wujiDocsDir.empty() && m_hasMeshes && setupCudaEval(ctx))
+#if defined(B4_HAVE_WUJI_CUDA) && !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
+		if (!m_wujiDocsDir.empty() && m_hasMeshes && setupCudaEval(ctx))
 		{
 			m_useCudaEval = true;
 			m_useCpuCore = false;
@@ -650,8 +541,8 @@ public:
 		if (std::fabs(orbitDegPerSec) > 1e-4f)
 			ctx.scene->orbitCameraYaw(orbitDegPerSec * std::min(dt, 0.05f));
 
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
-		if (m_useCudaEval && m_evalHandle && m_evalLib.loaded())
+#if defined(B4_HAVE_WUJI_CUDA) && !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
+		if (m_useCudaEval && m_evalHandle)
 		{
 			stepCudaEval(ctx, dt);
 			return;
@@ -694,7 +585,7 @@ public:
 		ImGui::Separator();
 		if (m_useCudaEval)
 		{
-			ImGui::TextColored(ImVec4(0.32f, 0.88f, 0.56f, 1.0f), "Backend: libwuji_eval.so (Exact wuji_hand.py CUDA)");
+			ImGui::TextColored(ImVec4(0.32f, 0.88f, 0.56f, 1.0f), "Backend: CUDA Policy Core (static mmp_ppo)");
 			ImGui::Text("Envs: %d | Rendered: %d (%dx%d grid)", m_numEnvs, m_renderN, m_gridCols, m_gridRows);
 			ImGui::Text("Goals/min: %.1f | Drop: %.2f%% | Ori err: %.3f rad", m_stats[0], m_stats[1] * 100.0,
 						m_stats[2]);
@@ -729,12 +620,12 @@ public:
 
 	bool onPick(ExampleContext& ctx, Vec3 ro, Vec3 rd, float& hitDist) override
 	{
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
-		if (m_useCudaEval && m_evalHandle && m_evalLib.supportsPick())
+#if defined(B4_HAVE_WUJI_CUDA) && !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
+		if (m_useCudaEval && m_evalHandle)
 		{
 			std::vector<float> pos3(size_t(m_renderN) * 3);
 			std::vector<float> orn4(size_t(m_renderN) * 4);
-			if (!m_evalLib.read_cubes(m_evalHandle, m_renderN, m_gridCols, m_gridRows, kSpacingX, kSpacingY,
+			if (!wuji_eval_read_cubes(m_evalHandle, m_renderN, m_gridCols, m_gridRows, kSpacingX, kSpacingY,
 									  pos3.data(), orn4.data()))
 				return false;
 
@@ -804,7 +695,7 @@ public:
 			const float tgtUnshifted[3] = {bestHitPt.x - m_cudaPickGridOff.x, bestHitPt.y - m_cudaPickGridOff.y,
 										   bestHitPt.z};
 			const float locA[3] = {bestLocalA.x, bestLocalA.y, bestLocalA.z};
-			m_evalLib.set_pick(m_evalHandle, m_cudaPickEnv, tgtUnshifted, locA, 14.0f, 1.0f, 5.0f);
+			wuji_eval_set_pick(m_evalHandle, m_cudaPickEnv, tgtUnshifted, locA, 14.0f, 1.0f, 5.0f);
 			hitDist = bestT;
 			return true;
 		}
@@ -840,14 +731,14 @@ public:
 
 	void onDrag(ExampleContext& ctx, Vec3 ro, Vec3 rd, float hitDist) override
 	{
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
-		if (m_useCudaEval && m_evalHandle && m_cudaPickEnv >= 0 && m_evalLib.supportsPick())
+#if defined(B4_HAVE_WUJI_CUDA) && !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
+		if (m_useCudaEval && m_evalHandle && m_cudaPickEnv >= 0)
 		{
 			m_cudaPickTarget = Vec3(ro.x + rd.x * hitDist, ro.y + rd.y * hitDist, ro.z + rd.z * hitDist);
 			const float tgtUnshifted[3] = {m_cudaPickTarget.x - m_cudaPickGridOff.x,
 										   m_cudaPickTarget.y - m_cudaPickGridOff.y, m_cudaPickTarget.z};
 			const float locA[3] = {m_cudaPickLocalA.x, m_cudaPickLocalA.y, m_cudaPickLocalA.z};
-			m_evalLib.set_pick(m_evalHandle, m_cudaPickEnv, tgtUnshifted, locA, 14.0f, 1.0f, 5.0f);
+			wuji_eval_set_pick(m_evalHandle, m_cudaPickEnv, tgtUnshifted, locA, 14.0f, 1.0f, 5.0f);
 			return;
 		}
 #endif
@@ -864,10 +755,10 @@ public:
 
 	void onRelease(ExampleContext& ctx) override
 	{
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
-		if (m_useCudaEval && m_evalHandle && m_cudaPickEnv >= 0 && m_evalLib.clear_pick)
+#if defined(B4_HAVE_WUJI_CUDA) && !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
+		if (m_useCudaEval && m_evalHandle && m_cudaPickEnv >= 0)
 		{
-			m_evalLib.clear_pick(m_evalHandle);
+			wuji_eval_clear_pick(m_evalHandle);
 			m_cudaPickEnv = -1;
 			return;
 		}
@@ -892,7 +783,6 @@ private:
 	void locateWujiResources(const ExampleContext& ctx)
 	{
 		m_wujiDocsDir.clear();
-		m_wujiLibPath.clear();
 #if !defined(__EMSCRIPTEN__)
 		namespace fs = std::filesystem;
 		std::vector<fs::path> docCandidates;
@@ -922,46 +812,6 @@ private:
 			{
 				m_wujiDocsDir = fs::canonical(c, ec).string();
 				if (m_wujiDocsDir.empty()) m_wujiDocsDir = c.string();
-				break;
-			}
-		}
-
-		std::vector<fs::path> libCandidates;
-		if (const char* env = std::getenv("B4_WUJI_LIB"); env && env[0]) libCandidates.push_back(fs::path(env));
-#ifdef B4_WUJI_EVAL_PATH
-		libCandidates.emplace_back(B4_WUJI_EVAL_PATH);
-#endif
-		if (!ctx.dataDir.empty())
-			libCandidates.push_back(fs::path(ctx.dataDir) / ".." / "build-cpp-rl" / "libwuji_eval.so");
-		if (const char* env = std::getenv("MMP_DIR"); env && env[0])
-		{
-			libCandidates.push_back(fs::path(env) / "build-cpp-rl" / "libwuji_eval.so");
-			libCandidates.push_back(fs::path(env) / "dashboard" / "build" / "libwuji_eval.so");
-		}
-		if (!m_wujiDocsDir.empty())
-		{
-			fs::path repo = fs::path(m_wujiDocsDir).parent_path().parent_path();
-			libCandidates.push_back(repo / "build-cpp-rl" / "libwuji_eval.so");
-			libCandidates.push_back(repo / "dashboard" / "build" / "libwuji_eval.so");
-		}
-		if (!ctx.dataDir.empty())
-		{
-			fs::path p(ctx.dataDir);
-			libCandidates.push_back(p / ".." / ".." / "metamorphysics" / "build-cpp-rl" / "libwuji_eval.so");
-			libCandidates.push_back(p / ".." / ".." / "metamorphysics" / "dashboard" / "build" / "libwuji_eval.so");
-		}
-		if (const char* home = std::getenv("HOME"); home && home[0])
-		{
-			libCandidates.push_back(fs::path(home) / "dev" / "metamorphysics" / "build-cpp-rl" / "libwuji_eval.so");
-			libCandidates.push_back(fs::path(home) / "dev" / "metamorphysics" / "dashboard" / "build" / "libwuji_eval.so");
-		}
-		for (const auto& c : libCandidates)
-		{
-			std::error_code ec;
-			if (fs::is_regular_file(c, ec))
-			{
-				m_wujiLibPath = fs::canonical(c, ec).string();
-				if (m_wujiLibPath.empty()) m_wujiLibPath = c.string();
 				break;
 			}
 		}
@@ -1011,7 +861,7 @@ private:
 		return shape;
 	}
 
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
+#if defined(B4_HAVE_WUJI_CUDA) && !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
 	bool setupCudaEval(ExampleContext& ctx)
 	{
 		static const int kEnvPresets[7] = {1, 16, 64, 256, 1024, 4096, 16384};
@@ -1032,17 +882,12 @@ private:
 		if (!wuji_json::readTextFile(m_wujiDocsDir + "/wuji_data.json", dataJson)) return false;
 		long long offsets[26] = {};
 		if (!wuji_json::parseDataSections(dataJson, trainCfg, offsets)) return false;
-		if (!m_evalLib.load(m_wujiLibPath)) return false;
 
 		int cudaDev = 0;
 		cudaGetDevice(&cudaDev);
 		const std::string dataBin = m_wujiDocsDir + "/wuji_data.bin";
-		m_evalHandle = m_evalLib.create(cudaDev, m_numEnvs, seed, bf16 ? 1 : 0, dataBin.c_str(), offsets);
-		if (!m_evalHandle)
-		{
-			m_evalLib.unload();
-			return false;
-		}
+		m_evalHandle = wuji_eval_create(cudaDev, m_numEnvs, seed, bf16 ? 1 : 0, dataBin.c_str(), offsets);
+		if (!m_evalHandle) return false;
 
 		// Partition link meshes vs die mesh (exact wuji_hand.py layout).
 		std::vector<const WujiMeshEntry*> linkMeshes;
@@ -1054,7 +899,7 @@ private:
 		}
 		if (linkMeshes.empty() || !dieMesh)
 		{
-			m_evalLib.destroy(m_evalHandle);
+			wuji_eval_destroy(m_evalHandle);
 			m_evalHandle = nullptr;
 			return false;
 		}
@@ -1124,17 +969,14 @@ private:
 		syncCudaEvalTransforms(*ctx.scene);
 		if (m_cudaPickEnv >= 0 && ctx.solver->showDebugLines)
 		{
-			if (m_evalLib.get_pick_anchor)
-			{
-				const float locA[3] = {m_cudaPickLocalA.x, m_cudaPickLocalA.y, m_cudaPickLocalA.z};
-				float wa[3] = {};
-				if (m_evalLib.get_pick_anchor(m_evalHandle, m_cudaPickEnv, m_gridCols, m_gridRows, kSpacingX,
-											  kSpacingY, locA, wa))
-					m_cudaPickAnchor = Vec3(wa[0], wa[1], wa[2]);
-			}
+			const float locA[3] = {m_cudaPickLocalA.x, m_cudaPickLocalA.y, m_cudaPickLocalA.z};
+			float wa[3] = {};
+			if (wuji_eval_get_pick_anchor(m_evalHandle, m_cudaPickEnv, m_gridCols, m_gridRows, kSpacingX,
+										  kSpacingY, locA, wa))
+				m_cudaPickAnchor = Vec3(wa[0], wa[1], wa[2]);
 			ctx.scene->drawLine(m_cudaPickAnchor, m_cudaPickTarget, Vec3(0.2f, 0.95f, 0.45f), 3.f);
 		}
-		m_evalLib.stats(m_evalHandle, m_stats);
+		wuji_eval_stats(m_evalHandle, m_stats);
 		ctx.bodyCount = (numLinks + 2) * m_numEnvs;
 		ctx.contactCount = 0;
 		return true;
@@ -1148,7 +990,7 @@ private:
 		{
 			m_lastZeroCopy = scene.writeInstanceVboFromGpu([&](uint64_t posPtr, uint64_t ornPtr, int totalInst) {
 				if (m_firstSlot + (numLinks + 2) * m_renderN > totalInst) return false;
-				return m_evalLib.write_vbo(m_evalHandle, m_renderN, m_gridCols, m_gridRows, kSpacingX, kSpacingY,
+				return wuji_eval_write_vbo(m_evalHandle, m_renderN, m_gridCols, m_gridRows, kSpacingX, kSpacingY,
 										   m_linkIds.data(), numLinks, m_firstSlot, posPtr, ornPtr) != 0;
 			});
 		}
@@ -1157,7 +999,7 @@ private:
 			const int total = (numLinks + 2) * m_renderN;
 			m_cpuPos3.resize(size_t(total) * 3);
 			m_cpuOrn4.resize(size_t(total) * 4);
-			if (m_evalLib.read_transforms(m_evalHandle, m_renderN, m_gridCols, m_gridRows, kSpacingX, kSpacingY,
+			if (wuji_eval_read_transforms(m_evalHandle, m_renderN, m_gridCols, m_gridRows, kSpacingX, kSpacingY,
 										  m_linkIds.data(), numLinks, m_cpuPos3.data(), m_cpuOrn4.data()))
 			{
 				for (int k = 0; k < total && k < int(m_instanceHandles.size()); ++k)
@@ -1188,26 +1030,23 @@ private:
 		}
 		if (stepsToRun > 0)
 		{
-			m_evalLib.step(m_evalHandle, stepsToRun);
+			wuji_eval_step(m_evalHandle, stepsToRun);
 			m_policySteps += stepsToRun;
 		}
 		syncCudaEvalTransforms(*ctx.scene);
 		if (m_cudaPickEnv >= 0 && ctx.solver->showDebugLines)
 		{
-			if (m_evalLib.get_pick_anchor)
-			{
-				const float locA[3] = {m_cudaPickLocalA.x, m_cudaPickLocalA.y, m_cudaPickLocalA.z};
-				float wa[3] = {};
-				if (m_evalLib.get_pick_anchor(m_evalHandle, m_cudaPickEnv, m_gridCols, m_gridRows, kSpacingX,
-											  kSpacingY, locA, wa))
-					m_cudaPickAnchor = Vec3(wa[0], wa[1], wa[2]);
-			}
+			const float locA[3] = {m_cudaPickLocalA.x, m_cudaPickLocalA.y, m_cudaPickLocalA.z};
+			float wa[3] = {};
+			if (wuji_eval_get_pick_anchor(m_evalHandle, m_cudaPickEnv, m_gridCols, m_gridRows, kSpacingX,
+										  kSpacingY, locA, wa))
+				m_cudaPickAnchor = Vec3(wa[0], wa[1], wa[2]);
 			ctx.scene->drawLine(m_cudaPickAnchor, m_cudaPickTarget, Vec3(0.2f, 0.95f, 0.45f), 3.f);
 		}
 
 		if (m_policySteps > 0 && ((m_policySteps % 25) == 0 || m_policySteps <= 2 || ctx.offline))
 		{
-			m_evalLib.stats(m_evalHandle, m_stats);
+			wuji_eval_stats(m_evalHandle, m_stats);
 			const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - m_wallStart).count();
 			m_envStepsPerSec = (wall > 1e-6) ? (double(m_numEnvs) * double(m_policySteps) / wall) : 0.0;
 		}
@@ -1757,12 +1596,13 @@ private:
 
 	void cleanupWuji()
 	{
-		if (m_evalHandle && m_evalLib.destroy)
+#if defined(B4_HAVE_WUJI_CUDA) && !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
+		if (m_evalHandle)
 		{
-			m_evalLib.destroy(m_evalHandle);
+			wuji_eval_destroy(m_evalHandle);
 			m_evalHandle = nullptr;
 		}
-		m_evalLib.unload();
+#endif
 		m_useCudaEval = false;
 		m_vboContiguous = false;
 		m_firstSlot = -1;
@@ -1782,13 +1622,11 @@ private:
 	}
 
 	std::string m_wujiDocsDir;
-	std::string m_wujiLibPath;
 	bool m_hasMeshes = false;
 	bool m_waitingForAssets = false;
 	WujiMeshPack m_meshPack;
 	AssetFetcher m_assetFetcher;
 
-	WujiEvalLib m_evalLib;
 	void* m_evalHandle = nullptr;
 	bool m_useCudaEval = false;
 	bool m_useCpuCore = false;

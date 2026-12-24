@@ -25,7 +25,7 @@ cmake --build build-cpu --target bullet4_example_browser -j
 ./build-cpu/examples/browser/bullet4_example_browser
 ```
 
-Native builds with GCC or Clang start with [Microduck Downhill Ski](samples/microduck_ski/README.md), the game of
+Native builds start with [Microduck Downhill Ski](samples/microduck_ski/README.md), the game of
 [metamorphysics.ai](https://metamorphysics.ai) with its shared top 10. Use `--sample NAME` to start with another sample,
 or File > Examples.
 

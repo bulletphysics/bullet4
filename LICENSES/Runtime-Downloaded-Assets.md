@@ -18,7 +18,7 @@ these files are redistributed in this repository.** Passing `--offline` (or
 - **Files fetched at runtime from `metamorphysics/metamorphysics_web/docs/data/`:**
   - `wuji/`: `wuji_data.{json,bin}`, `assets/{meshes.json,meshes.bin,die_red.png,die_blue.png}`, `meshes/right/*.STL` — **MIT** (Copyright (c) 2025 Wuji Technology, `wuji-description`) and **Apache-2.0** (`wuji-isaaclab`).
   - `piper/`: `*_{detail,grid}.npz`, `materials_{detail,grid}.png`, `table/table.{obj,png}`, `meshes/*.stl` — **MIT** (Copyright (c) 2024 RosenYin) and **BSD-3-Clause** (Copyright (c) 2017 Erwin Coumans / Google Inc., wooden table).
-  - `dex/`: `renders/visuals.npz` (Rizon 4s + Sharpa Wave + FMB peg93/board571 meshes) — **CC BY 4.0** (FMB benchmark geometry) / Apache-2.0.
+  - `dex/`: `renders/visuals.npz` (Rizon 4s + Sharpa Wave + FMB peg93/board571 meshes), `fmb_geometry.bin` (peg93 convex hull & board571 SDF), and `dex_{rand,upright}_policy.npz` (pre-trained Guarded LSTM and Upright MLP RL actor policies) — **CC BY 4.0** (FMB benchmark geometry) / **Apache-2.0**.
   - `deepmimic/`: `assets/spinkick_tables.npz` and `assets/spinkick_policy.npz` — MimicKit spin-kick reference motion tables and trained `[1024, 512]` RL actor policy weights.
   - `bullet3_deformables/`: `banana.vtk` and `reduced_{torus,cube,beam}/` tetrahedral meshes & eigenmodes — **Zlib** (Bullet 3).
 

@@ -155,9 +155,14 @@ private:
 		o.pilot = ctx.params->getBool("Computer Plays", false);
 		// MICRODUCK_SKI_BOARD: another table (a stand-in on this computer, for tests); empty: none
 		o.board = ctx.offline || !ctx.params->getBool("Shared Top 10", true) ? "" : fromEnvironment("MICRODUCK_SKI_BOARD", o.board);
+#ifdef _WIN32
+		const std::string base = fromEnvironment("LOCALAPPDATA", fromEnvironment("APPDATA", fromEnvironment("USERPROFILE", "")));
+		o.store = base.empty() || ctx.offline ? "" : base + "/bullet4/microduck_ski_top10.json";
+#else
 		const std::string home = fromEnvironment("XDG_DATA_HOME", fromEnvironment("HOME", ""));
 		const std::string folder = std::getenv("XDG_DATA_HOME") ? home : home + "/.local/share";
 		o.store = home.empty() || ctx.offline ? "" : folder + "/bullet4/microduck_ski_top10.json";
+#endif
 		o.store = fromEnvironment("MICRODUCK_SKI_STORE", o.store);
 		m_game = std::make_unique<ski::Game>(m_sim, m_scene.get(), std::move(o));
 		m_game->openPaper = [] {

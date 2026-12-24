@@ -12,10 +12,19 @@ if((SPONGE_BULLET_SOURCE AND NOT SPONGE_BULLET_BUILD) OR (SPONGE_BULLET_BUILD AN
   message(FATAL_ERROR "Set both SPONGE_BULLET_SOURCE and SPONGE_BULLET_BUILD for CPU verification")
 endif()
 find_package(CUDAToolkit REQUIRED)
-add_library(mmp_sponge SHARED Sponge.cu)
-target_include_directories(mmp_sponge PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
+option(MMP_SPONGE_SHARED "Build mmp_sponge as SHARED (OFF -> STATIC for static linking in Bullet 4)" OFF)
+if(MMP_SPONGE_SHARED)
+  set(_MMP_SPONGE_LIB_TYPE SHARED)
+else()
+  set(_MMP_SPONGE_LIB_TYPE STATIC)
+endif()
+add_library(mmp_sponge ${_MMP_SPONGE_LIB_TYPE} Sponge.cu)
+set_target_properties(mmp_sponge PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(mmp_sponge
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
 target_compile_features(mmp_sponge PRIVATE cuda_std_17)
-target_link_libraries(mmp_sponge PRIVATE CUDA::cublas CUDA::cuda_driver)
+target_link_libraries(mmp_sponge PUBLIC CUDA::cublas CUDA::cuda_driver)
 
 add_executable(sponge_check sponge_check.cpp)
 target_compile_features(sponge_check PRIVATE cxx_std_17)

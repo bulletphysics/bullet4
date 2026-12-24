@@ -47,6 +47,14 @@
     }                                                                                           \
   } while (0)
 
+// Isolate baked TDS CUDA kernel symbols so multiple static TDS worlds link cleanly together.
+#define tds_kernel_prepare_0_float wuji_cu_tds_kernel_prepare_0_float
+#define tds_kernel_prepare_1_float wuji_cu_tds_kernel_prepare_1_float
+#define tds_kernel_step_0_float wuji_cu_tds_kernel_step_0_float
+#define tds_kernel_step_1_float wuji_cu_tds_kernel_step_1_float
+#define tds_kernel_step_2_float wuji_cu_tds_kernel_step_2_float
+#define tds_kernel_poses_0_float wuji_cu_tds_kernel_poses_0_float
+#define tds_kernel_links_0_float wuji_cu_tds_kernel_links_0_float
 #define TDS_KERNELS_FLOAT 1
 #include "kernels_cuda.cu"
 
@@ -640,7 +648,13 @@ void* wuji_eval_create(int device, int num_envs, unsigned int seed, int bf16, co
   WUJI_CK(cudaEventCreateWithFlags(&ev->anchorEvent, cudaEventDisableTiming));
 
   // Create PPO and load pre-trained actor weights & observation normalizer from wuji_data.bin.
+  // If BF16/CUTLASS was requested on a build without CUTLASS, automatically fall back to cuBLASLt TF32.
   ev->ppo = mmp_ppo_create_cfg(&cfg, 42ull, ev->dObs, ev->dRew, ev->dDone, ev->dTo, ev->dAct);
+  if (!ev->ppo && cfg.bf16) {
+    cfg.bf16 = 0;
+    cfg.epi = 0;
+    ev->ppo = mmp_ppo_create_cfg(&cfg, 42ull, ev->dObs, ev->dRew, ev->dDone, ev->dTo, ev->dAct);
+  }
   if (!ev->ppo) {
     std::fprintf(stderr, "wuji_eval: mmp_ppo_create_cfg failed\n");
     return nullptr;

@@ -17,5 +17,9 @@ static inline int min(int a, int b) { return a < b ? a : b; }
 static inline int max(int a, int b) { return a > b ? a : b; }
 static inline void atomicAdd(float* a, float v) { *a += v; }
 #ifndef offsetof
+#if defined(_MSC_VER) && _MSC_VER < 1925
+#define offsetof(t, m) ((size_t)&(((t*)0)->m))
+#else
 #define offsetof(t, m) __builtin_offsetof(t, m)
+#endif
 #endif

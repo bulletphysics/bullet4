@@ -8,13 +8,14 @@
 //   - Three interactive tools: Mouse (compliant top-patch drag), Piper gripper (3 STL links),
 //     and Wuji Hand 2 right hand (27 STL links with exact metallic/satin/coat/rubber finishes).
 //   - Prescribed trajectory or Force-Limited World Spring Servo (`foamServo`) drive.
-//   - Neo-Hookean FEM, Corotated FEM, and Reduced Deformable (modal) laws: runs on GPU via
-//     `libmmp_sponge.so` (`foamCreate`/`foamStep`/`foamDrive`/`foamServo`) when available,
-//     with an identical native C++ fallback for `-DB4_CPU=ON` and standalone builds.
+//   - Neo-Hookean FEM, Corotated FEM, and Reduced Deformable (modal) laws: statically linked
+//     with CUDA `mmp_sponge` (`foamCreate`/`foamStep`/`foamDrive`/`foamServo`) on CUDA builds,
+//     with an identical native C++ fallback for `-DB4_CPU=ON`, macOS, and WebAssembly.
 //   - Glossy veined marble tabletop, 40 red->green wipeable stripe cells, right-drag on y=0
 //     bar plane, wheel/slider grip closure, Demo / Start on table / Pick up & wipe routines.
 #include "b4_sample_common.h"
 #include "b4_download_ui.h"
+#include "sponge/Sponge.h"
 
 #include "imgui.h"
 #include "stb_image/stb_image.h"
@@ -32,11 +33,6 @@
 #include <sstream>
 #include <string>
 #include <vector>
-
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
-#include <dirent.h>
-#include <dlfcn.h>
-#endif
 
 namespace b4
 {
@@ -64,19 +60,6 @@ constexpr int kSpongeN = 105;
 constexpr int kSpongeT = 288;
 constexpr int kSpongeK = 24;
 constexpr int kStripeCount = 40;
-
-// Exact native binary layout of SpongeMesh (sponge/cuda/Sponge.h)
-struct SpongeMesh
-{
-	static constexpr int N = kSpongeN, T = kSpongeT, K = kSpongeK;
-	int tets[T][4];
-	float B[T][10];  // inverse rest matrix Dm^-1 (row-major 3x3), then volume
-	int adj[N][16];  // degree, followed by adjacent vertex indices
-	float rest[N][3];
-	float modes[K][N][3];
-	float eigen[K];
-	float mass, mu, lambda, lmax;
-};
 
 // ---------------- Minimal 3D vector & 3x3 column-matrix helpers ----------------
 
@@ -838,105 +821,6 @@ inline bool fileExists(const std::string& p)
 	return f.good();
 }
 
-// ---------------- Dynamic CUDA libmmp_sponge.so loader ----------------
-
-struct SpongeLibApi
-{
-	using FoamCreateFn = const char* (*)(void**, void*, float*, int, int, const SpongeMesh*, size_t, const void*,
-										 size_t, const void*);
-	using FoamStepFn = const char* (*)(void*, int, int, float, float*);
-	using FoamDriveFn = const char* (*)(void*, const float*, int, int, int, float);
-	using FoamServoFn = const char* (*)(void*, const float*, float*, int, int, int, float);
-	using FoamFreeFn = void (*)(void*);
-
-	void* dl = nullptr;
-	FoamCreateFn foamCreate = nullptr;
-	FoamStepFn foamStep = nullptr;
-	FoamDriveFn foamDrive = nullptr;
-	FoamServoFn foamServo = nullptr;
-	FoamFreeFn foamFree = nullptr;
-	std::string loadedPath;
-
-	bool valid() const { return foamCreate && foamStep && foamDrive && foamFree; }
-
-	void unload()
-	{
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
-		if (dl) dlclose(dl);
-#endif
-		dl = nullptr;
-		foamCreate = nullptr;
-		foamStep = nullptr;
-		foamDrive = nullptr;
-		foamServo = nullptr;
-		foamFree = nullptr;
-		loadedPath.clear();
-	}
-
-	bool tryLoad()
-	{
-		if (valid()) return true;
-#if !defined(B4_CPU) && !defined(_WIN32) && !defined(__EMSCRIPTEN__)
-		const char* home = std::getenv("HOME");
-		const char* xdg = std::getenv("XDG_CACHE_HOME");
-		const std::string homeStr = home ? std::string(home) : std::string();
-		const std::string cacheBase = (xdg && xdg[0]) ? std::string(xdg) : (homeStr + "/.cache");
-		std::vector<std::string> candidates = {
-			"../metamorphysics/build-cpp-rl/libmmp_sponge.so",
-			homeStr + "/dev/metamorphysics/build-cpp-rl/libmmp_sponge.so",
-			homeStr + "/dev/metamorphysics/examples/python/sponge/libmmp_sponge.so",
-		};
-		// Also search ~/.cache/mmp_sponge/*/libmmp_sponge.so (built automatically by sponge_rub.py)
-		const std::string cacheDir = cacheBase + "/mmp_sponge";
-		if (DIR* dir = opendir(cacheDir.c_str()))
-		{
-			while (struct dirent* ent = readdir(dir))
-			{
-				if (ent->d_name[0] == '.') continue;
-				const std::string p = cacheDir + "/" + ent->d_name + "/libmmp_sponge.so";
-				if (fileExists(p)) candidates.push_back(p);
-			}
-			closedir(dir);
-		}
-		for (const auto& p : candidates)
-		{
-			if (!fileExists(p)) continue;
-			int flags = RTLD_NOW | RTLD_LOCAL;
-#ifdef RTLD_DEEPBIND
-			flags |= RTLD_DEEPBIND;
-#endif
-			void* h = dlopen(p.c_str(), flags);
-			if (!h) h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
-			if (!h) continue;
-			auto fCreate = reinterpret_cast<FoamCreateFn>(dlsym(h, "foamCreate"));
-			auto fStep = reinterpret_cast<FoamStepFn>(dlsym(h, "foamStep"));
-			auto fDrive = reinterpret_cast<FoamDriveFn>(dlsym(h, "foamDrive"));
-			auto fServo = reinterpret_cast<FoamServoFn>(dlsym(h, "foamServo"));
-			auto fFree = reinterpret_cast<FoamFreeFn>(dlsym(h, "foamFree"));
-			if (fCreate && fStep && fDrive && fFree)
-			{
-				dl = h;
-				foamCreate = fCreate;
-				foamStep = fStep;
-				foamDrive = fDrive;
-				foamServo = fServo;
-				foamFree = fFree;
-				loadedPath = p;
-				return true;
-			}
-			dlclose(h);
-		}
-#endif
-		return false;
-	}
-};
-
-inline SpongeLibApi& sharedSpongeLib()
-{
-	static SpongeLibApi lib;
-	return lib;
-}
-
 // ---------------- SpongeRubSample ----------------
 
 class SpongeRubSample : public RigidBodySample
@@ -1314,19 +1198,18 @@ public:
 		const int totalBodies = m_pipeline->getNumBodies();
 		m_initialBodies.assign(m_np->getBodiesCpu(), m_np->getBodiesCpu() + totalBodies);
 
-		// Initialize CUDA libmmp_sponge.so if available (else seamless native CPU FEM fallback)
+		// Initialize statically linked CUDA mmp_sponge if built with CUDA (else seamless native CPU FEM fallback)
 		m_useCudaLib = false;
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
-		if (m_lib.tryLoad())
+#if defined(B4_HAVE_SPONGE_CUDA) && !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
 		{
-			const char* err = m_lib.foamCreate(&m_foamH, m_stream, reinterpret_cast<float*>(m_np->getBodiesGpu()),
-											   m_firstNode, 1, m_mesh, sizeof(SpongeMesh), nullptr, 0, nullptr);
+			const char* err = ::foamCreate(&m_foamH, m_stream, reinterpret_cast<float*>(m_np->getBodiesGpu()),
+										   m_firstNode, 1, m_mesh, sizeof(SpongeMesh), nullptr, 0, nullptr);
 			if (!err && m_foamH)
 			{
 				const size_t driveFloats = std::max<size_t>(7u, size_t(26 * m_links + (m_servo ? 6 : 0)));
 				cudaMalloc(&m_dDriveBuf, driveFloats * sizeof(float));
 				if (m_servo) cudaMalloc(&m_dServoState, 10 * sizeof(float));
-				m_useCudaLib = (!m_servo || m_lib.foamServo != nullptr);
+				m_useCudaLib = true;
 			}
 			else
 			{
@@ -1516,7 +1399,7 @@ public:
 		int wiped = 0;
 		for (bool t : m_touched)
 			if (t) ++wiped;
-		ImGui::Text("Backend: %s (%d substeps)", m_useCudaLib ? "CUDA libmmp_sponge" : "Native CPU FEM",
+		ImGui::Text("Backend: %s (%d substeps)", m_useCudaLib ? "CUDA mmp_sponge (static)" : "Native CPU FEM",
 					substepsPerFrame(false));
 		ImGui::Text("Minimum volume ratio J: %.3f", m_minJ);
 		char barLbl[48];
@@ -2067,7 +1950,7 @@ private:
 		const int iters = femIters(offline);
 		const float subDt = kFrameDt / float(steps);
 
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
+#if defined(B4_HAVE_SPONGE_CUDA) && !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
 		if (m_useCudaLib)
 		{
 			std::vector<float> hDrive;
@@ -2103,13 +1986,13 @@ private:
 				for (int phase = 0; phase < steps; ++phase)
 				{
 					if (m_servo)
-						m_lib.foamServo(m_foamH, m_dDriveBuf, m_dServoState, m_links, phase, steps, subDt);
+						::foamServo(m_foamH, m_dDriveBuf, m_dServoState, m_links, phase, steps, subDt);
 					else
-						m_lib.foamDrive(m_foamH, m_dDriveBuf, m_links, phase, steps, subDt);
-					m_lib.foamStep(m_foamH, m_method, iters, subDt, nullptr);
+						::foamDrive(m_foamH, m_dDriveBuf, m_links, phase, steps, subDt);
+					::foamStep(m_foamH, m_method, iters, subDt, nullptr);
 					m_pipeline->stepSimulation(subDt);
 				}
-				if (m_servo) m_lib.foamServo(m_foamH, m_dDriveBuf, m_dServoState, m_links, steps, steps, subDt);
+				if (m_servo) ::foamServo(m_foamH, m_dDriveBuf, m_dServoState, m_links, steps, steps, subDt);
 			};
 
 			// Replay all 24 foam+PGS substeps in one CUDA graph (exact C++ port of sponge/foam.py::FrameGraph).
@@ -2321,10 +2204,10 @@ private:
 	void cleanupFoam()
 	{
 		destroyFrameGraphs();
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
-		if (m_foamH && m_lib.foamFree)
+#if defined(B4_HAVE_SPONGE_CUDA) && !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
+		if (m_foamH)
 		{
-			m_lib.foamFree(m_foamH);
+			::foamFree(m_foamH);
 			m_foamH = nullptr;
 		}
 		if (m_dDriveBuf)
@@ -2342,7 +2225,6 @@ private:
 	}
 
 	const SpongeMesh* m_mesh = nullptr;
-	SpongeLibApi& m_lib = sharedSpongeLib();
 	void* m_foamH = nullptr;
 	float* m_dDriveBuf = nullptr;
 	float* m_dServoState = nullptr;

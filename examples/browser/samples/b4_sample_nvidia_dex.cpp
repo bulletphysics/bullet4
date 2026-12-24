@@ -4,19 +4,19 @@
 // Bullet 4 Example Browser: NVIDIA Dex (Rizon 4s + Sharpa Wave) dexterous FMB peg insertion.
 //
 // Faithful C++ port of `metamorphysics/examples/python/nvidia_dex.py`:
-//   - Primary CUDA mode (when `libdex_eval.so` + `MMP_Dex/renders/visuals.npz` are found locally):
-//     runs the exact pre-trained RL policies in pure CUDA via `dlopen` (zero Python, zero PyTorch):
+//   - Statically linked pre-trained RL policies on BOTH CUDA and cross-platform CPU (zero .so, zero .cubin):
 //       * "Randomized 3D Pose (Guarded LSTM)" (default): unassisted full-DR guarded C+ recurrent LSTM
-//         (60 Hz policy / 120 Hz baked TDS soft-contact + guarded DaT, single CUDA graph, BF16 Tensor Cores)
+//         (60 Hz policy / 120 Hz baked TDS soft-contact + guarded DaT; single CUDA graph + BF16 Tensor Cores on GPU)
 //       * "Upright Assisted (MLP)": earlier assisted upright-only feed-forward policy
-//     with zero-copy CUDA-GL VBO transform writes, up to 8,192 parallel GPU envs (1..25 rendered stations),
+//     with zero-copy CUDA-GL VBO transform writes on GPU, up to 8,192 parallel GPU envs (1..25 rendered stations),
 //     exact studio marble floor, etched-slate worktop, glowing cyan pedestal/wrist rings, live success/hold
-//     telemetry, and in-graph right-mouse peg picking!
-//   - Fallback mode (CPU `-DB4_CPU=ON`, WebAssembly, `--offline` CTests, or standalone bullet4 without
-//     `libdex_eval.so`): builds a live Bullet 4 rigid-body FMB peg-insertion station (with exact `visuals.npz`
-//     meshes if present, or procedural Rizon-Sharpa geometry) with interactive right-mouse peg dragging.
+//     telemetry, and interactive right-mouse peg picking!
+//   - Offline CTest fallback (`--offline`): builds a lightweight Bullet 4 rigid-body FMB peg-insertion station.
 #include "b4_sample_common.h"
 #include "b4_download_ui.h"
+#ifdef B4_HAVE_DEX_EVAL
+#include "dex_core/dex_eval_api.h"
+#endif
 
 #include "imgui.h"
 
@@ -34,9 +34,8 @@
 #include <string>
 #include <vector>
 
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
 #include <cuda_runtime_api.h>
-#include <dlfcn.h>
 #endif
 
 namespace b4
@@ -409,70 +408,6 @@ inline int registerDexMeshPart(ExampleScene& scene, const DexMeshPart& m)
 	return sh;
 }
 
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
-// Dynamic dlopen wrapper for Bullet 4's pure C++/CUDA libdex_eval.so
-struct DexEvalLib
-{
-	void* handle = nullptr;
-	int (*num_robot_links)() = nullptr;
-	const char* (*robot_link_name)(int) = nullptr;
-	void* (*create)(int, int, int, unsigned int, float, int, const char*, const char*) = nullptr;
-	int (*step)(void*, int) = nullptr;
-	int (*sync)(void*) = nullptr;
-	int (*write_vbo)(void*, int, const float*, const int*, int, int, uint64_t, uint64_t) = nullptr;
-	int (*read_transforms)(void*, int, const float*, const int*, int, float*, float*) = nullptr;
-	int (*read_pegs)(void*, int, const float*, float*) = nullptr;
-	int (*set_pick)(void*, int, const float*, const float*) = nullptr;
-	int (*clear_pick)(void*) = nullptr;
-	int (*get_pick_anchor)(void*, float*) = nullptr;
-	int (*stats)(void*, double*) = nullptr;
-	void (*destroy)(void*) = nullptr;
-
-	bool load(const std::string& path)
-	{
-		if (handle) return true;
-		// Keep the evaluator's PPO symbols separate from those of the host.
-		int flags = RTLD_NOW | RTLD_LOCAL;
-#ifdef RTLD_DEEPBIND
-		flags |= RTLD_DEEPBIND;
-#endif
-		handle = dlopen(path.c_str(), flags);
-		if (!handle) return false;
-		auto sym = [&](auto& fn, const char* name) {
-			fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(handle, name));
-			return fn != nullptr;
-		};
-		const bool ok = sym(num_robot_links, "dex_eval_num_robot_links") &&
-						sym(robot_link_name, "dex_eval_robot_link_name") && sym(create, "dex_eval_create") &&
-						sym(step, "dex_eval_step") && sym(sync, "dex_eval_sync") &&
-						sym(write_vbo, "dex_eval_write_vbo") && sym(read_transforms, "dex_eval_read_transforms") &&
-						sym(stats, "dex_eval_stats") && sym(destroy, "dex_eval_destroy");
-		// Optional pick ABI
-		sym(read_pegs, "dex_eval_read_pegs");
-		sym(set_pick, "dex_eval_set_pick");
-		sym(clear_pick, "dex_eval_clear_pick");
-		sym(get_pick_anchor, "dex_eval_get_pick_anchor");
-		if (!ok)
-		{
-			dlclose(handle);
-			handle = nullptr;
-		}
-		return ok;
-	}
-
-	bool supportsPick() const { return handle && read_pegs && set_pick && clear_pick && get_pick_anchor; }
-
-	void unload()
-	{
-		if (handle)
-		{
-			dlclose(handle);
-			handle = nullptr;
-		}
-	}
-};
-#endif
-
 // -----------------------------------------------------------------------------
 // NVIDIA Dex Sample
 // -----------------------------------------------------------------------------
@@ -508,7 +443,7 @@ public:
 	void setup(ExampleContext& ctx) override
 	{
 		cleanupDex();
-		m_useCudaEval = false;
+		m_usePolicyEval = false;
 		m_accumDt = 0.f;
 		m_policySteps = 0;
 		m_envStepsPerSec = 0.0;
@@ -520,8 +455,13 @@ public:
 		m_policyMode = std::clamp(ctx.params->getInt("Policy", 0), 0, 1);
 		const int envIdx = std::clamp(ctx.params->getInt("Parallel Envs", 2), 0, 4);
 		const int renIdx = std::clamp(ctx.params->getInt("Rendered Robots", 4), 0, 4);
+#if defined(B4_CPU) || defined(__EMSCRIPTEN__)
+		m_numEnvs = 1;
+		m_renderN = 1;
+#else
 		m_numEnvs = kEnvChoices[envIdx];
 		m_renderN = std::min(m_numEnvs, kRenderChoices[renIdx]);
+#endif
 		m_closeup = ctx.params->getBool("Close-Up Camera", true);
 		m_jitterMm = ctx.params->getFloat("Upright Jitter (mm)", 25.f);
 		m_seed = ctx.params->getInt("Seed", m_policyMode == 0 ? kDefaultSeedRand : kDefaultSeedUpright);
@@ -535,24 +475,26 @@ public:
 		locateDexResources(ctx);
 		m_waitingForAssets = false;
 
-		if (m_dexRootDir.empty() && !ctx.offline)
+		if ((m_dexRootDir.empty() || m_dexPolicyDir.empty()) && !ctx.offline)
 		{
 			destroyWorld();
 			m_waitingForAssets = true;
-			m_useCudaEval = false;
+			m_usePolicyEval = false;
 			ctx.scene->setBackgroundColor(0.08f, 0.09f, 0.11f);
 			ctx.bodyCount = 0;
-			m_assetFetcher.startDownload({"dex/renders/visuals.npz"}, false, ctx.dataDir, ctx.assetsDir, false);
-			ctx.statusText = "NVIDIA Dex: downloading meshes (29 MB)...";
+			m_assetFetcher.startDownload({"dex/renders/visuals.npz", "dex/fmb_geometry.bin", "dex/dex_rand_policy.npz",
+										  "dex/dex_upright_policy.npz"},
+										 false, ctx.dataDir, ctx.assetsDir, false);
+			ctx.statusText = "NVIDIA Dex: downloading meshes & RL policies (~47 MB)...";
 			return;
 		}
 
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
-		if (!ctx.offline && !m_dexRootDir.empty() && !m_dexLibPath.empty())
+#ifdef B4_HAVE_DEX_EVAL
+		if (!ctx.offline && !m_dexRootDir.empty() && !m_dexPolicyDir.empty())
 		{
-			if (setupCudaEval(ctx))
+			if (setupPolicyEval(ctx))
 			{
-				m_useCudaEval = true;
+				m_usePolicyEval = true;
 				applyDexCamera(*ctx.scene, m_closeup);
 				return;
 			}
@@ -593,10 +535,10 @@ public:
 			ctx.scene->orbitCameraYaw(orbitDegSec * std::min(dt, 0.05f));
 		}
 
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
-		if (m_useCudaEval && m_evalHandle)
+#ifdef B4_HAVE_DEX_EVAL
+		if (m_usePolicyEval && m_evalHandle)
 		{
-			stepCudaEval(ctx, dt);
+			stepPolicyEval(ctx, dt);
 			return;
 		}
 #endif
@@ -608,10 +550,11 @@ public:
 	{
 		if (!m_waitingForAssets) return;
 		drawAssetDownloadCard(ctx, m_assetFetcher, "NVIDIA Dex",
-							  "Flexiv Rizon 4s + Sharpa Wave 5-finger hand + FMB board/peg meshes (~29 MB)",
-							  [&]() {
-								  m_assetFetcher.startDownload({"dex/renders/visuals.npz"}, false, ctx.dataDir,
-															   ctx.assetsDir, false);
+							  "Flexiv Rizon 4s + Sharpa Wave meshes & pre-trained LSTM/MLP policies (~47 MB)", [&]() {
+								  m_assetFetcher.startDownload({"dex/renders/visuals.npz", "dex/fmb_geometry.bin",
+																"dex/dex_rand_policy.npz",
+																"dex/dex_upright_policy.npz"},
+															   false, ctx.dataDir, ctx.assetsDir, false);
 							  });
 	}
 
@@ -620,15 +563,21 @@ public:
 		if (m_waitingForAssets)
 		{
 			drawAssetDownloadSidebar(ctx, m_assetFetcher, [&]() {
-				m_assetFetcher.startDownload({"dex/renders/visuals.npz"}, false, ctx.dataDir, ctx.assetsDir, false);
+				m_assetFetcher.startDownload({"dex/renders/visuals.npz", "dex/fmb_geometry.bin",
+											  "dex/dex_rand_policy.npz", "dex/dex_upright_policy.npz"},
+											 false, ctx.dataDir, ctx.assetsDir, false);
 			});
 			return;
 		}
 		ImGui::Spacing();
 		ImGui::Separator();
-		if (m_useCudaEval)
+		if (m_usePolicyEval)
 		{
-			ImGui::TextColored(ImVec4(0.32f, 0.88f, 0.56f, 1.0f), "Backend: libdex_eval.so (Exact nvidia_dex.py CUDA)");
+#if defined(B4_CPU) || defined(__EMSCRIPTEN__)
+			ImGui::TextColored(ImVec4(0.32f, 0.88f, 0.56f, 1.0f), "Backend: Cross-Platform Policy Core (static)");
+#else
+			ImGui::TextColored(ImVec4(0.32f, 0.88f, 0.56f, 1.0f), "Backend: CUDA Policy Core (static, zero cubin)");
+#endif
 			ImGui::Text("Mode: %s", m_policyMode == 0 ? "Randomized 3D-Pose (Guarded LSTM)" : "Upright Assisted (MLP)");
 			ImGui::Text("Envs: %d | Rendered: %d (%dx%d grid)", m_numEnvs, m_renderN, m_gridCols, m_gridRows);
 			if (m_policyMode == 0)
@@ -641,16 +590,17 @@ public:
 				ImGui::Text("Pickup: %.1f%% | Seated: %.1f%% | Cleared: %.1f%%", m_stats[4] * 100.0, m_stats[5] * 100.0,
 							m_stats[6] * 100.0);
 			}
+#if defined(B4_CPU) || defined(__EMSCRIPTEN__)
+			ImGui::Text("Policy rate: %.1f Hz | Invalid: %d", m_envStepsPerSec, int(m_stats[3]));
+#else
 			ImGui::Text("Throughput: %.2fM env-steps/s | Invalid: %d", m_envStepsPerSec * 1e-6, int(m_stats[3]));
 			ImGui::TextDisabled("Zero-copy CUDA-GL VBO: %s", m_lastZeroCopy ? "ON" : "CPU fallback");
+#endif
 		}
 		else
 		{
 			ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.32f, 1.0f), "Backend: Bullet 4 Rigid-Body Station (%s)",
 							   m_assets.valid ? "Exact visuals.npz" : "Procedural");
-			ImGui::TextWrapped("To run the full 4,096-env pre-trained CUDA LSTM policy (nvidia_dex.py), build "
-							   "libdex_eval.so in Bullet 4 (export_dex_cpp.py + cmake --build build-cpp-rl "
-							   "--target dex_eval) or set B4_DEX_LIB / MMP_DEX_ROOT.");
 			ImGui::TextDisabled("Right-drag the green peg93 to drop/insert into the orange board571.");
 		}
 	}
@@ -664,11 +614,11 @@ public:
 
 	bool onPick(ExampleContext& ctx, Vec3 ro, Vec3 rd, float& hitDist) override
 	{
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
-		if (m_useCudaEval && m_evalHandle && m_evalLib.supportsPick())
+#ifdef B4_HAVE_DEX_EVAL
+		if (m_usePolicyEval && m_evalHandle)
 		{
 			std::vector<float> pegPos(size_t(m_renderN) * 3);
-			if (!m_evalLib.read_pegs(m_evalHandle, m_renderN, m_xyOffsets.data(), pegPos.data())) return false;
+			if (!dex_eval_read_pegs(m_evalHandle, m_renderN, m_xyOffsets.data(), pegPos.data())) return false;
 
 			// Exact ray-sphere pick test matching nvidia_dex.py::start_pick (7.5 cm pick radius around peg93).
 			const float rLen = std::sqrt(rd.x * rd.x + rd.y * rd.y + rd.z * rd.z);
@@ -698,14 +648,14 @@ public:
 			}
 			if (bestW < 0) return false;
 
-			m_cudaPickWorld = bestW;
-			m_cudaPickGridOff = Vec3(m_xyOffsets[size_t(bestW) * 2 + 0], m_xyOffsets[size_t(bestW) * 2 + 1], 0.f);
-			m_cudaPickTarget = Vec3(ro.x + d.x * bestT, ro.y + d.y * bestT, ro.z + d.z * bestT);
-			m_cudaPickAnchor = bestCenter;
-			const float tgtLocal[3] = {m_cudaPickTarget.x - m_cudaPickGridOff.x,
-									   m_cudaPickTarget.y - m_cudaPickGridOff.y, m_cudaPickTarget.z};
-			const float gxy[2] = {m_cudaPickGridOff.x, m_cudaPickGridOff.y};
-			m_evalLib.set_pick(m_evalHandle, bestW, tgtLocal, gxy);
+			m_pickWorld = bestW;
+			m_pickGridOff = Vec3(m_xyOffsets[size_t(bestW) * 2 + 0], m_xyOffsets[size_t(bestW) * 2 + 1], 0.f);
+			m_pickTarget = Vec3(ro.x + d.x * bestT, ro.y + d.y * bestT, ro.z + d.z * bestT);
+			m_pickAnchor = bestCenter;
+			const float tgtLocal[3] = {m_pickTarget.x - m_pickGridOff.x, m_pickTarget.y - m_pickGridOff.y,
+									   m_pickTarget.z};
+			const float gxy[2] = {m_pickGridOff.x, m_pickGridOff.y};
+			dex_eval_set_pick(m_evalHandle, bestW, tgtLocal, gxy);
 			hitDist = bestT;
 			return true;
 		}
@@ -715,17 +665,17 @@ public:
 
 	void onDrag(ExampleContext& ctx, Vec3 ro, Vec3 rd, float hitDist) override
 	{
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
-		if (m_useCudaEval && m_evalHandle && m_cudaPickWorld >= 0 && m_evalLib.supportsPick())
+#ifdef B4_HAVE_DEX_EVAL
+		if (m_usePolicyEval && m_evalHandle && m_pickWorld >= 0)
 		{
 			const float rLen = std::sqrt(rd.x * rd.x + rd.y * rd.y + rd.z * rd.z);
 			if (rLen < 1e-8f) return;
 			const Vec3 d(rd.x / rLen, rd.y / rLen, rd.z / rLen);
-			m_cudaPickTarget = Vec3(ro.x + d.x * hitDist, ro.y + d.y * hitDist, ro.z + d.z * hitDist);
-			const float tgtLocal[3] = {m_cudaPickTarget.x - m_cudaPickGridOff.x,
-									   m_cudaPickTarget.y - m_cudaPickGridOff.y, m_cudaPickTarget.z};
-			const float gxy[2] = {m_cudaPickGridOff.x, m_cudaPickGridOff.y};
-			m_evalLib.set_pick(m_evalHandle, m_cudaPickWorld, tgtLocal, gxy);
+			m_pickTarget = Vec3(ro.x + d.x * hitDist, ro.y + d.y * hitDist, ro.z + d.z * hitDist);
+			const float tgtLocal[3] = {m_pickTarget.x - m_pickGridOff.x, m_pickTarget.y - m_pickGridOff.y,
+									   m_pickTarget.z};
+			const float gxy[2] = {m_pickGridOff.x, m_pickGridOff.y};
+			dex_eval_set_pick(m_evalHandle, m_pickWorld, tgtLocal, gxy);
 			return;
 		}
 #endif
@@ -734,11 +684,11 @@ public:
 
 	void onRelease(ExampleContext& ctx) override
 	{
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
-		if (m_useCudaEval && m_evalHandle && m_cudaPickWorld >= 0 && m_evalLib.clear_pick)
+#ifdef B4_HAVE_DEX_EVAL
+		if (m_usePolicyEval && m_evalHandle && m_pickWorld >= 0)
 		{
-			m_evalLib.clear_pick(m_evalHandle);
-			m_cudaPickWorld = -1;
+			dex_eval_clear_pick(m_evalHandle);
+			m_pickWorld = -1;
 			return;
 		}
 #endif
@@ -747,7 +697,7 @@ public:
 
 	const char* helpText() const override
 	{
-		if (m_useCudaEval)
+		if (m_usePolicyEval)
 			return "Right-drag ANY green peg93 to pull or disturb it while the Rizon 4s + Sharpa Wave LSTM policy "
 				   "re-grasps, reorients, and inserts it into board571! Toggle Close-Up Camera to inspect the full grid.";
 		return "NVIDIA Dex (Bullet 4 fallback): right-drag the green peg93 to drop or insert it into the orange board.";
@@ -781,7 +731,7 @@ private:
 	void locateDexResources(const ExampleContext& ctx)
 	{
 		m_dexRootDir.clear();
-		m_dexLibPath.clear();
+		m_dexPolicyDir.clear();
 #if !defined(__EMSCRIPTEN__)
 		namespace fs = std::filesystem;
 		std::vector<fs::path> rootCandidates;
@@ -802,62 +752,43 @@ private:
 		}
 		if (const char* home = std::getenv("HOME"); home && home[0])
 		{
+			rootCandidates.push_back(fs::path(home) / "dev" / "final" / "metamorphysics_web" / "docs" / "data" / "dex");
 			rootCandidates.push_back(fs::path(home) / "dev" / "MMP_Dex");
 		}
-		// Prefer a full local MMP_Dex checkout (with runs/ checkpoints for libdex_eval.so) before falling back
-		// to a cached visual-only pack so local CUDA policy evaluation is never shadowed by the cache.
+		auto hasPolicyPack = [](const fs::path& dir) {
+			std::error_code ec;
+			const bool hasGeo = fs::is_regular_file(dir / "fmb_geometry.bin", ec);
+			const bool hasCompact = fs::is_regular_file(dir / "dex_rand_policy.npz", ec) &&
+									fs::is_regular_file(dir / "dex_upright_policy.npz", ec);
+			const bool hasLegacy = fs::is_regular_file(dir / "runs" / "peg-dat" / "adapt-guard" / "C" / "last.npz", ec);
+			return hasGeo && (hasCompact || hasLegacy);
+		};
+		// First pass: directory containing BOTH visuals.npz and the policy + geometry pack
 		for (const auto& c : rootCandidates)
 		{
 			std::error_code ec;
-			if (fs::is_regular_file(c / "renders" / "visuals.npz", ec) && fs::is_directory(c / "runs", ec))
+			if (fs::is_regular_file(c / "renders" / "visuals.npz", ec) && hasPolicyPack(c))
+			{
+				std::string resolved = fs::canonical(c, ec).string();
+				if (resolved.empty()) resolved = c.string();
+				m_dexRootDir = resolved;
+				m_dexPolicyDir = resolved;
+				return;
+			}
+		}
+		// Second pass: locate visuals and policy/geometry independently if split across local checkouts
+		for (const auto& c : rootCandidates)
+		{
+			std::error_code ec;
+			if (m_dexRootDir.empty() && fs::is_regular_file(c / "renders" / "visuals.npz", ec))
 			{
 				m_dexRootDir = fs::canonical(c, ec).string();
 				if (m_dexRootDir.empty()) m_dexRootDir = c.string();
-				break;
 			}
-		}
-		if (m_dexRootDir.empty())
-		{
-			for (const auto& c : rootCandidates)
+			if (m_dexPolicyDir.empty() && hasPolicyPack(c))
 			{
-				std::error_code ec;
-				if (fs::is_regular_file(c / "renders" / "visuals.npz", ec))
-				{
-					m_dexRootDir = fs::canonical(c, ec).string();
-					if (m_dexRootDir.empty()) m_dexRootDir = c.string();
-					break;
-				}
-			}
-		}
-
-		std::vector<fs::path> libCandidates;
-		if (const char* env = std::getenv("B4_DEX_LIB"); env && env[0]) libCandidates.push_back(fs::path(env));
-#ifdef B4_DEX_EVAL_PATH
-		libCandidates.emplace_back(B4_DEX_EVAL_PATH);
-#endif
-		if (!ctx.dataDir.empty())
-			libCandidates.push_back(fs::path(ctx.dataDir) / ".." / "build-cpp-rl" / "libdex_eval.so");
-		if (const char* env = std::getenv("MMP_DIR"); env && env[0])
-		{
-			libCandidates.push_back(fs::path(env) / "build-cpp-rl" / "libdex_eval.so");
-		}
-		if (!ctx.dataDir.empty())
-		{
-			fs::path p(ctx.dataDir);
-			libCandidates.push_back(p / ".." / ".." / "metamorphysics" / "build-cpp-rl" / "libdex_eval.so");
-		}
-		if (const char* home = std::getenv("HOME"); home && home[0])
-		{
-			libCandidates.push_back(fs::path(home) / "dev" / "metamorphysics" / "build-cpp-rl" / "libdex_eval.so");
-		}
-		for (const auto& c : libCandidates)
-		{
-			std::error_code ec;
-			if (fs::is_regular_file(c, ec))
-			{
-				m_dexLibPath = fs::canonical(c, ec).string();
-				if (m_dexLibPath.empty()) m_dexLibPath = c.string();
-				break;
+				m_dexPolicyDir = fs::canonical(c, ec).string();
+				if (m_dexPolicyDir.empty()) m_dexPolicyDir = c.string();
 			}
 		}
 #else
@@ -884,27 +815,27 @@ private:
 		}
 	}
 
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
-	bool setupCudaEval(ExampleContext& ctx)
+#ifdef B4_HAVE_DEX_EVAL
+	bool setupPolicyEval(ExampleContext& ctx)
 	{
-		if (!m_evalLib.load(m_dexLibPath)) return false;
-
 		int dev = 0;
+#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
 		cudaGetDevice(&dev);
-		m_evalHandle = m_evalLib.create(dev, m_numEnvs, m_policyMode, static_cast<unsigned int>(m_seed), m_jitterMm, 1,
-										m_dexRootDir.c_str(), nullptr);
+#endif
+		m_evalHandle = dex_eval_create(dev, m_numEnvs, m_policyMode, static_cast<unsigned int>(m_seed), m_jitterMm, 1,
+									   m_dexPolicyDir.c_str(), nullptr);
 		if (!m_evalHandle) return false;
 
 		std::map<std::string, int> linkIndex;
-		const int nLinks = m_evalLib.num_robot_links();
+		const int nLinks = dex_eval_num_robot_links();
 		for (int i = 0; i < nLinks; ++i)
 		{
-			const char* nm = m_evalLib.robot_link_name(i);
+			const char* nm = dex_eval_robot_link_name(i);
 			if (nm && nm[0]) linkIndex[nm] = i;
 		}
 		if (!loadDexVisualAssets(m_dexRootDir + "/renders/visuals.npz", linkIndex, m_assets))
 		{
-			m_evalLib.destroy(m_evalHandle);
+			dex_eval_destroy(m_evalHandle);
 			m_evalHandle = nullptr;
 			return false;
 		}
@@ -1001,32 +932,34 @@ private:
 			}
 		}
 
-		syncCudaEvalTransforms(*ctx.scene);
-		m_evalLib.stats(m_evalHandle, m_stats);
+		syncPolicyEvalTransforms(*ctx.scene);
+		dex_eval_stats(m_evalHandle, m_stats);
 		ctx.bodyCount = m_numEnvs * 53;
 		ctx.contactCount = 0;
 		return true;
 	}
 
-	void syncCudaEvalTransforms(ExampleScene& scene)
+	void syncPolicyEvalTransforms(ExampleScene& scene)
 	{
 		const int nParts = int(m_partLinkIdx.size());
 		m_lastZeroCopy = false;
+#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__)
 		if (m_vboContiguous && m_firstSlot >= 0)
 		{
 			m_lastZeroCopy = scene.writeInstanceVboFromGpu([&](uint64_t posPtr, uint64_t ornPtr, int totalInst) {
 				if (m_firstSlot + (nParts + 4) * m_renderN > totalInst) return false;
-				return m_evalLib.write_vbo(m_evalHandle, m_renderN, m_xyOffsets.data(), m_partLinkIdx.data(), nParts,
-										   m_firstSlot, posPtr, ornPtr) != 0;
+				return dex_eval_write_vbo(m_evalHandle, m_renderN, m_xyOffsets.data(), m_partLinkIdx.data(), nParts,
+										  m_firstSlot, posPtr, ornPtr) != 0;
 			});
 		}
+#endif
 		if (!m_lastZeroCopy)
 		{
 			const int total = (nParts + 4) * m_renderN;
 			m_cpuPos3.resize(size_t(total) * 3);
 			m_cpuOrn4.resize(size_t(total) * 4);
-			if (m_evalLib.read_transforms(m_evalHandle, m_renderN, m_xyOffsets.data(), m_partLinkIdx.data(), nParts,
-										  m_cpuPos3.data(), m_cpuOrn4.data()))
+			if (dex_eval_read_transforms(m_evalHandle, m_renderN, m_xyOffsets.data(), m_partLinkIdx.data(), nParts,
+										 m_cpuPos3.data(), m_cpuOrn4.data()))
 			{
 				for (int k = 0; k < total && k < int(m_dynHandles.size()); ++k)
 				{
@@ -1040,14 +973,15 @@ private:
 		}
 	}
 
-	void stepCudaEval(ExampleContext& ctx, float dt)
+	void stepPolicyEval(ExampleContext& ctx, float dt)
 	{
 		int stepsToRun = 1;
 		if (!ctx.offline)
 		{
 			m_accumDt += std::min(dt, 0.1f);
 			stepsToRun = 0;
-			while (m_accumDt >= kPolicyDt && stepsToRun < 4)
+			const int maxCatchup = (m_numEnvs <= 4) ? 2 : 4;
+			while (m_accumDt >= kPolicyDt && stepsToRun < maxCatchup)
 			{
 				m_accumDt -= kPolicyDt;
 				++stepsToRun;
@@ -1055,21 +989,20 @@ private:
 		}
 		if (stepsToRun > 0)
 		{
-			m_evalLib.step(m_evalHandle, stepsToRun);
+			dex_eval_step(m_evalHandle, stepsToRun);
 			m_policySteps += stepsToRun;
 		}
-		syncCudaEvalTransforms(*ctx.scene);
-		if (m_cudaPickWorld >= 0 && ctx.solver->showDebugLines)
+		syncPolicyEvalTransforms(*ctx.scene);
+		if (m_pickWorld >= 0 && ctx.solver->showDebugLines)
 		{
 			float wa[3] = {};
-			if (m_evalLib.get_pick_anchor && m_evalLib.get_pick_anchor(m_evalHandle, wa))
-				m_cudaPickAnchor = Vec3(wa[0], wa[1], wa[2]);
-			ctx.scene->drawLine(m_cudaPickAnchor, m_cudaPickTarget, Vec3(0.2f, 0.95f, 0.45f), 3.f);
+			if (dex_eval_get_pick_anchor(m_evalHandle, wa)) m_pickAnchor = Vec3(wa[0], wa[1], wa[2]);
+			ctx.scene->drawLine(m_pickAnchor, m_pickTarget, Vec3(0.2f, 0.95f, 0.45f), 3.f);
 		}
 
 		if (m_policySteps > 0 && ((m_policySteps % 20) == 0 || m_policySteps <= 2 || ctx.offline))
 		{
-			m_evalLib.stats(m_evalHandle, m_stats);
+			dex_eval_stats(m_evalHandle, m_stats);
 			const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - m_wallStart).count();
 			m_envStepsPerSec = (wall > 1e-6) ? (double(m_numEnvs) * double(m_policySteps) / wall) : 0.0;
 		}
@@ -1079,16 +1012,26 @@ private:
 		char buf[240];
 		if (m_policyMode == 0)
 		{
+#if defined(B4_CPU) || defined(__EMSCRIPTEN__)
+			std::snprintf(buf, sizeof(buf), "NVIDIA Dex LSTM (CPU) | step %d | %.1f Hz | socket %.0f%% | lift %.0f%%",
+						  m_policySteps, m_envStepsPerSec, m_stats[0] * 100.0, m_stats[5] * 100.0);
+#else
 			std::snprintf(buf, sizeof(buf),
 						  "%d envs (%d drawn) | socket %.1f%% | 2s holds %.1f%% | %.2fM env-steps/s", m_numEnvs,
 						  m_renderN, m_stats[0] * 100.0, m_stats[1] * 100.0, m_envStepsPerSec * 1e-6);
+#endif
 		}
 		else
 		{
+#if defined(B4_CPU) || defined(__EMSCRIPTEN__)
+			std::snprintf(buf, sizeof(buf), "NVIDIA Dex MLP (CPU) | step %d | %.1f Hz | pickup %.0f%% | seated %.0f%%",
+						  m_policySteps, m_envStepsPerSec, m_stats[4] * 100.0, m_stats[5] * 100.0);
+#else
 			std::snprintf(buf, sizeof(buf),
 						  "%d envs (%d drawn) | pickup %.1f%% | seated %.1f%% | cleared %.1f%% | %.2fM env-steps/s",
 						  m_numEnvs, m_renderN, m_stats[4] * 100.0, m_stats[5] * 100.0, m_stats[6] * 100.0,
 						  m_envStepsPerSec * 1e-6);
+#endif
 		}
 		ctx.statusText = buf;
 	}
@@ -1257,14 +1200,15 @@ private:
 
 	void cleanupDex()
 	{
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
-		if (m_evalHandle && m_evalLib.destroy)
+#ifdef B4_HAVE_DEX_EVAL
+		if (m_evalHandle)
 		{
-			m_evalLib.destroy(m_evalHandle);
+			dex_eval_destroy(m_evalHandle);
 			m_evalHandle = nullptr;
 		}
-		m_cudaPickWorld = -1;
 #endif
+		m_pickWorld = -1;
+		m_usePolicyEval = false;
 		m_dynHandles.clear();
 		m_partLinkIdx.clear();
 		m_xyOffsets.clear();
@@ -1274,11 +1218,11 @@ private:
 	}
 
 	std::string m_dexRootDir;
-	std::string m_dexLibPath;
+	std::string m_dexPolicyDir;
 	DexVisualAssets m_assets;
 	AssetFetcher m_assetFetcher;
 	bool m_waitingForAssets = false;
-	bool m_useCudaEval = false;
+	bool m_usePolicyEval = false;
 
 	int m_policyMode = 0;
 	int m_numEnvs = 1024;
@@ -1305,14 +1249,11 @@ private:
 	bool m_vboContiguous = false;
 	bool m_lastZeroCopy = false;
 
-#if !defined(B4_CPU) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
-	DexEvalLib m_evalLib;
 	void* m_evalHandle = nullptr;
-	int m_cudaPickWorld = -1;
-	Vec3 m_cudaPickGridOff{0.f, 0.f, 0.f};
-	Vec3 m_cudaPickTarget{0.f, 0.f, 0.f};
-	Vec3 m_cudaPickAnchor{0.f, 0.f, 0.f};
-#endif
+	int m_pickWorld = -1;
+	Vec3 m_pickGridOff{0.f, 0.f, 0.f};
+	Vec3 m_pickTarget{0.f, 0.f, 0.f};
+	Vec3 m_pickAnchor{0.f, 0.f, 0.f};
 };
 
 }  // namespace

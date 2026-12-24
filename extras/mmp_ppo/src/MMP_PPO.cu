@@ -175,7 +175,7 @@ __device__ __forceinline__ float eval_std(float raw_o, float bias, const Dist& d
 // ---------------------------------------------------------------------------------------------------------------
 // kernels
 
-// h = elu(h + b) in place, on a (rows, cols) GEMM output
+// h = elu(h + b) or relu(h + b) in place, on a (rows, cols) GEMM output
 __global__ void k_bias_elu(float* __restrict__ h, const float* __restrict__ b, int rows, int cols) {
   int n = rows * cols;
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) h[i] = elu(h[i] + b[i % cols]);
@@ -186,6 +186,20 @@ __global__ void k_bias_elu4(float4* __restrict__ h, const float4* __restrict__ b
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
     float4 v = h[i], c = b[i % cols4];
     h[i] = make_float4(elu(v.x + c.x), elu(v.y + c.y), elu(v.z + c.z), elu(v.w + c.w));
+  }
+}
+
+__global__ void k_bias_relu(float* __restrict__ h, const float* __restrict__ b, int rows, int cols) {
+  int n = rows * cols;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+    h[i] = fmaxf(h[i] + b[i % cols], 0.0f);
+}
+
+__global__ void k_bias_relu4(float4* __restrict__ h, const float4* __restrict__ b, int rows, int cols4) {
+  int n = rows * cols4;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    float4 v = h[i], c = b[i % cols4];
+    h[i] = make_float4(fmaxf(v.x + c.x, 0.0f), fmaxf(v.y + c.y, 0.0f), fmaxf(v.z + c.z, 0.0f), fmaxf(v.w + c.w, 0.0f));
   }
 }
 
@@ -836,6 +850,21 @@ __global__ void k_elu_bwd_bias(float* __restrict__ dh, const float* __restrict__
   atomicAdd(&gb[c], s);
 }
 
+__global__ void k_relu_bwd_bias(float* __restrict__ dh, const float* __restrict__ h, float* __restrict__ gb, int rows,
+                                int cols) {
+  const int c = threadIdx.x + blockIdx.y * blockDim.x;
+  if (c >= cols) return;
+  const int r0 = blockIdx.x * BWD_ROWS, r1 = min(rows, r0 + BWD_ROWS);
+  float s = 0.0f;
+  for (int r = r0; r < r1; ++r) {
+    size_t k = size_t(r) * cols + c;
+    float g = h[k] > 0.0f ? dh[k] : 0.0f;
+    dh[k] = g;
+    s += g;
+  }
+  atomicAdd(&gb[c], s);
+}
+
 // squared gradient norms of the actor ([0, split)) and the critic ([split, n))
 __global__ void k_grad_sq(const float* __restrict__ g, int n, int split, float* macc_norm) {
   float a = 0.0f, c = 0.0f;
@@ -1037,6 +1066,11 @@ struct PPO {
   // the CUTLASS path (epi = 1): bias + ELU fused into the forward GEMMs, elu' (and the bias gradients' per-tile column
   // sums: epi_bias, FP32/TF32 only; MMP_PPO_EPI_BIAS=0 sums them in a separate pass) into the backward GEMMs
   int epi = 0, epi_bias = 1;
+#ifdef MMP_PPO_RELU
+  int use_relu = 1;
+#else
+  int use_relu = 0;
+#endif
   std::map<std::array<long long, 17>, int> cut_cfg;  // the fastest tile configuration per fused GEMM
   std::vector<void*> allocs;
 
@@ -1472,6 +1506,14 @@ struct PPO {
   void bias_elu(float* y, const float* b, int rows, int n, cudaStream_t st) {
     const int threads = 256, per = n % 4 == 0 ? 4 : 1;
     const int grid = std::max(1, std::min(4096, (rows * n / per + threads - 1) / threads));
+    if (use_relu) {
+      if (per == 4)
+        k_bias_relu4<<<grid, threads, 0, st>>>(reinterpret_cast<float4*>(y), reinterpret_cast<const float4*>(b), rows,
+                                               n / 4);
+      else
+        k_bias_relu<<<grid, threads, 0, st>>>(y, b, rows, n);
+      return;
+    }
     if (per == 4)
       k_bias_elu4<<<grid, threads, 0, st>>>(reinterpret_cast<float4*>(y), reinterpret_cast<const float4*>(b), rows,
                                             n / 4);
@@ -1589,7 +1631,10 @@ struct PPO {
       return false;
     {
       dim3 grid((rows + BWD_ROWS - 1) / BWD_ROWS, (k + 127) / 128);
-      k_elu_bwd_bias<<<grid, std::min(k, 128), 0, st>>>(dz[lo - 1], a.H[lo - 1], g + nt.b[lo - 1], rows, k);
+      if (use_relu)
+        k_relu_bwd_bias<<<grid, std::min(k, 128), 0, st>>>(dz[lo - 1], a.H[lo - 1], g + nt.b[lo - 1], rows, k);
+      else
+        k_elu_bwd_bias<<<grid, std::min(k, 128), 0, st>>>(dz[lo - 1], a.H[lo - 1], g + nt.b[lo - 1], rows, k);
     }
     for (int l = lo - 1; l >= 0; --l) {
       const int wl = nt.sizes[l + 1], wp = nt.sizes[l];
@@ -1598,7 +1643,10 @@ struct PPO {
       if (l > 0) {
         if (!gemm_nt(dz[l], p + nt.w[l], dz[l - 1], rows, wp, wl)) return false;
         dim3 grid((rows + BWD_ROWS - 1) / BWD_ROWS, (wp + 127) / 128);
-        k_elu_bwd_bias<<<grid, std::min(wp, 128), 0, st>>>(dz[l - 1], a.H[l - 1], g + nt.b[l - 1], rows, wp);
+        if (use_relu)
+          k_relu_bwd_bias<<<grid, std::min(wp, 128), 0, st>>>(dz[l - 1], a.H[l - 1], g + nt.b[l - 1], rows, wp);
+        else
+          k_elu_bwd_bias<<<grid, std::min(wp, 128), 0, st>>>(dz[l - 1], a.H[l - 1], g + nt.b[l - 1], rows, wp);
       }
     }
     return true;
@@ -2182,6 +2230,30 @@ int mmp_ppo_set_mode(void* h, int deterministic, int update_norm) {
   PPO* q = static_cast<PPO*>(h);
   q->deterministic = deterministic;
   q->update_norm = update_norm;
+  return 1;
+}
+
+int mmp_ppo_set_activation(void* h, int activation) {
+  PPO* q = static_cast<PPO*>(h);
+  if (!q) return 0;
+  const int want_relu = (activation == MMP_PPO_ACT_RELU) ? 1 : 0;
+#ifdef MMP_PPO_RELU
+  constexpr int compiled_relu = 1;
+#else
+  constexpr int compiled_relu = 0;
+#endif
+  if (want_relu != compiled_relu) {
+    // Compiled CUTLASS epilogues are specialized to one activation; disabling BF16/epi is unsafe once
+    // BF16-only direct minibatches or AMP have been configured.
+    if (q->direct() || q->direct_x || q->amp_on) {
+      fprintf(stderr,
+              "MMP_PPO: cannot switch activation after direct minibatches or AMP setup (link mmp_ppo_relu for BF16 ReLU)\n");
+      return 0;
+    }
+    q->epi = 0;
+    q->bf = 0;
+  }
+  q->use_relu = want_relu;
   return 1;
 }
 

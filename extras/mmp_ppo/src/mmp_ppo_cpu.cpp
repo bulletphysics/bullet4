@@ -64,25 +64,18 @@ struct Rng {
   }
 };
 
-inline float act_fn(float z) {
-#ifdef MMP_PPO_RELU
-  return z > 0.0f ? z : 0.0f;
-#else
-  return z >= 0.0f ? z : (std::exp(z) - 1.0f);
-#endif
+inline float act_fn(float z, bool use_relu) {
+  return use_relu ? (z > 0.0f ? z : 0.0f) : (z >= 0.0f ? z : (std::exp(z) - 1.0f));
 }
 
-inline float act_deriv_from_h(float h) {
-#ifdef MMP_PPO_RELU
-  return h > 0.0f ? 1.0f : 0.0f;
-#else
-  return h >= 0.0f ? 1.0f : (h + 1.0f);
-#endif
+inline float act_deriv_from_h(float h, bool use_relu) {
+  return use_relu ? (h > 0.0f ? 1.0f : 0.0f) : (h >= 0.0f ? 1.0f : (h + 1.0f));
 }
 
 // Cache-friendly row-major GEMMs:
 // Y (M x N) = X (M x K) * W (K x N) + bias (N)
-void gemm_forward(const float* X, const float* W, const float* b, float* Y, int M, int K, int N, bool apply_act) {
+void gemm_forward(const float* X, const float* W, const float* b, float* Y, int M, int K, int N, bool apply_act,
+                  bool use_relu) {
   for (int i = 0; i < M; ++i) {
     float* yi = Y + size_t(i) * N;
     for (int j = 0; j < N; ++j) yi[j] = b[j];
@@ -94,7 +87,7 @@ void gemm_forward(const float* X, const float* W, const float* b, float* Y, int 
       for (int j = 0; j < N; ++j) yi[j] += xik * wk[j];
     }
     if (apply_act) {
-      for (int j = 0; j < N; ++j) yi[j] = act_fn(yi[j]);
+      for (int j = 0; j < N; ++j) yi[j] = act_fn(yi[j], use_relu);
     }
   }
 }
@@ -173,6 +166,11 @@ struct CpuPpo {
 
   Rng rng{42};
   uint32_t iter = 0;
+#ifdef MMP_PPO_RELU
+  bool use_relu = true;
+#else
+  bool use_relu = false;
+#endif
 
   static void make_layout(NetLayout& net, const int* sizes, int L, size_t& off) {
     net.L = L;
@@ -365,7 +363,8 @@ struct CpuPpo {
     for (int l = 0; l < net.L; ++l) {
       const bool hidden = (l < net.L - 1);
       float* dst = hidden ? H[l].data() : out;
-      gemm_forward(cur_in, p.data() + net.w[l], p.data() + net.b[l], dst, rows, net.sizes[l], net.sizes[l + 1], hidden);
+      gemm_forward(cur_in, p.data() + net.w[l], p.data() + net.b[l], dst, rows, net.sizes[l], net.sizes[l + 1], hidden,
+                   use_relu);
       cur_in = dst;
     }
   }
@@ -381,7 +380,7 @@ struct CpuPpo {
       if (l > 0) {
         const int sz = rows * net.sizes[l];
         const float* hprev = H[l - 1].data();
-        for (int idx = 0; idx < sz; ++idx) dX[idx] *= act_deriv_from_h(hprev[idx]);
+        for (int idx = 0; idx < sz; ++idx) dX[idx] *= act_deriv_from_h(hprev[idx], use_relu);
         cur_dZ = dX;
       }
     }
@@ -829,6 +828,11 @@ int mmp_ppo_set_mode(void* h, int deterministic, int update_norm) {
   CpuPpo* q = static_cast<CpuPpo*>(h);
   q->deterministic = deterministic;
   q->update_norm = update_norm;
+  return 1;
+}
+
+int mmp_ppo_set_activation(void* h, int activation) {
+  static_cast<CpuPpo*>(h)->use_relu = (activation == MMP_PPO_ACT_RELU);
   return 1;
 }
 
