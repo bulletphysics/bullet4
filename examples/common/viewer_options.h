@@ -45,7 +45,7 @@ struct ViewerOptions
 {
 	int width = 1024, height = 768, steps = -1, captureEvery = 1, videoFrames = 600;
 	float fps = 60, traceScale = 1;
-	bool vsync = false, pathTracer = false, profile = false, tables = false;
+	bool vsync = true, pathTracer = false, profile = false, tables = false;
 	std::string screenshot, capture, video;
 
 	bool parse(const Argument& a)

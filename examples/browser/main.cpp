@@ -106,6 +106,10 @@ int main(int argc, char** argv)
 			const size_t eq = kv.find('=');
 			if (eq != std::string::npos) opts.paramOverrides.push_back({kv.substr(0, eq), kv.substr(eq + 1)});
 		}
+		else if (a == "--vsync")
+			opts.vsync = true;
+		else if (a == "--no-vsync")
+			opts.vsync = false;
 		else if (a == "--no-ui")
 			opts.showUI = false;
 		else if (a == "--list")

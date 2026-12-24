@@ -23,6 +23,15 @@
 #include "imgui.h"
 
 #if !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <cuda_gl_interop.h>
 #include <cuda_runtime.h>
 #endif

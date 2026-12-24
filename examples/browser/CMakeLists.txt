@@ -79,15 +79,21 @@ endif()
 
 # Microduck downhill ski. Its core is compiled as the web game's is, or its runs would not be the same to the last bit
 # (the server of the shared top 10 plays every run again and compares): options of its own, nothing of Bullet 4 in it.
-if(NOT EMSCRIPTEN AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+if(NOT EMSCRIPTEN AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" OR MSVC))
   set(_B4_SKI "${CMAKE_CURRENT_SOURCE_DIR}/samples/microduck_ski")
   add_library(microduck_ski STATIC
     "${_B4_SKI}/core/ski_core.cpp" "${_B4_SKI}/core/kernels.cpp" "${_B4_SKI}/core/math.cpp" "${_B4_SKI}/ski_sim.cpp")
   set_target_properties(microduck_ski PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_compile_features(microduck_ski PUBLIC cxx_std_17)
-  set_source_files_properties(
-    "${_B4_SKI}/core/ski_core.cpp" "${_B4_SKI}/core/kernels.cpp" "${_B4_SKI}/core/math.cpp" PROPERTIES COMPILE_OPTIONS
-    "-O2;-ffreestanding;-nostdinc;-isystem;${_B4_SKI}/core/shim;-I${_B4_SKI}/core;-fno-exceptions;-fno-rtti;-fno-math-errno;-fno-fast-math;-ffp-contract=off;-fno-threadsafe-statics;-fvisibility=hidden")
+  if(MSVC)
+    set_source_files_properties(
+      "${_B4_SKI}/core/ski_core.cpp" "${_B4_SKI}/core/kernels.cpp" "${_B4_SKI}/core/math.cpp" PROPERTIES COMPILE_OPTIONS
+      "/O2;/fp:strict;/X;/I${_B4_SKI}/core/shim;/I${_B4_SKI}/core;/EHs-c-;/GR-;/bigobj;/wd4068;/wd4100;/wd4189;/wd4244;/wd4305")
+  else()
+    set_source_files_properties(
+      "${_B4_SKI}/core/ski_core.cpp" "${_B4_SKI}/core/kernels.cpp" "${_B4_SKI}/core/math.cpp" PROPERTIES COMPILE_OPTIONS
+      "-O2;-ffreestanding;-nostdinc;-isystem;${_B4_SKI}/core/shim;-I${_B4_SKI}/core;-fno-exceptions;-fno-rtti;-fno-math-errno;-fno-fast-math;-ffp-contract=off;-fno-threadsafe-statics;-fvisibility=hidden")
+  endif()
   list(APPEND _B4_BUILTIN_SAMPLE_SOURCES
     samples/b4_sample_microduck_ski.cpp samples/microduck_ski/ski_game.cpp samples/microduck_ski/ski_scene.cpp
     samples/microduck_ski/ski_page.cpp samples/microduck_ski/ski_board.cpp)

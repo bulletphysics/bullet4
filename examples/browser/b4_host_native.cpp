@@ -689,6 +689,7 @@ public:
 		m_vsync = opts.vsync;
 		m_app->set_vsync(m_vsync);
 		m_app->m_renderer->init();
+		m_app->set_vsync(m_vsync);
 		m_app->set_background_color(0.74f, 0.83f, 0.93f);
 		m_scene.app = m_app.get();
 		m_scene.onCameraReset = [this]() { m_flyVel = Vec3(0.f, 0.f, 0.f); };

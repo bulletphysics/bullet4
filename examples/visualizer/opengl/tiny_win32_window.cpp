@@ -58,8 +58,12 @@ int getSpecialKeyFromVirtualKeycode(int virtualKeyCode) {
   if (virtualKeyCode >= '0' && virtualKeyCode <= '9') {
     return virtualKeyCode;
   }
-  unsigned char supported_chars[] = { VK_OEM_PERIOD,VK_OEM_COMMA, VK_OEM_PLUS, VK_OEM_MINUS};
-  unsigned char converted_chars[] = { '.',',', '+', '-'};
+  unsigned char supported_chars[] = {
+      VK_OEM_PERIOD, VK_OEM_COMMA, VK_OEM_PLUS, VK_OEM_MINUS,
+      VK_OEM_4,      VK_OEM_6,     VK_OEM_1,    VK_OEM_2,
+      VK_OEM_3,      VK_OEM_5,     VK_OEM_7};
+  unsigned char converted_chars[] = {
+      '.', ',', '+', '-', '[', ']', ';', '/', '`', '\\', '\''};
   for (int i=0;i<sizeof(supported_chars)/sizeof(char);i++)
   {
       unsigned char code = supported_chars[i];

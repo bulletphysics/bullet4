@@ -246,7 +246,7 @@ TinyOpenGL3App::TinyOpenGL3App(const char* title, int width, int height,
   }
 
   m_window->set_window_title(title);
-  m_window->set_vsync(false);
+  m_window->set_vsync(true);
 
   assert(glGetError() == GL_NO_ERROR);
 

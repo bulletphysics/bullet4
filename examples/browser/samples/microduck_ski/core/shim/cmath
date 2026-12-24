@@ -54,6 +54,97 @@ WM_F1(cospif, wm_cospi)
 static inline float atan2f(float y, float x) { return float(wm_atan2(double(y), double(x))); }
 static inline float powf(float x, float y) { return float(wm_pow(double(x), double(y))); }
 
+#if defined(_MSC_VER) && !defined(__clang__)
+extern "C" {
+double __cdecl sqrt(double);
+float __cdecl sqrtf(float);
+}
+#pragma intrinsic(sqrt)
+static inline uint32_t wm_f32_bits(float x) { return __builtin_bit_cast(uint32_t, x); }
+static inline float wm_f32_from(uint32_t b) { return __builtin_bit_cast(float, b); }
+static inline uint64_t wm_f64_bits(double x) { return __builtin_bit_cast(uint64_t, x); }
+static inline double wm_f64_from(uint64_t b) { return __builtin_bit_cast(double, b); }
+
+static inline float fabsf(float x) { return wm_f32_from(wm_f32_bits(x) & 0x7fffffffu); }
+static inline double fabs(double x) { return wm_f64_from(wm_f64_bits(x) & 0x7fffffffffffffffuLL); }
+static inline float copysignf(float x, float y) {
+  return wm_f32_from((wm_f32_bits(x) & 0x7fffffffu) | (wm_f32_bits(y) & 0x80000000u));
+}
+static inline double copysign(double x, double y) {
+  return wm_f64_from((wm_f64_bits(x) & 0x7fffffffffffffffuLL) | (wm_f64_bits(y) & 0x8000000000000000uLL));
+}
+static inline bool isfinite(float x) { return (wm_f32_bits(x) & 0x7f800000u) != 0x7f800000u; }
+static inline bool isfinite(double x) { return (wm_f64_bits(x) & 0x7ff0000000000000uLL) != 0x7ff0000000000000uLL; }
+static inline bool isnan(float x) { return (wm_f32_bits(x) & 0x7fffffffu) > 0x7f800000u; }
+static inline bool isnan(double x) { return (wm_f64_bits(x) & 0x7fffffffffffffffuLL) > 0x7ff0000000000000uLL; }
+static inline bool isinf(float x) { return (wm_f32_bits(x) & 0x7fffffffu) == 0x7f800000u; }
+static inline bool isinf(double x) { return (wm_f64_bits(x) & 0x7fffffffffffffffuLL) == 0x7ff0000000000000uLL; }
+static inline bool signbit(float x) { return (wm_f32_bits(x) >> 31) != 0; }
+static inline bool signbit(double x) { return (wm_f64_bits(x) >> 63) != 0; }
+
+static inline float truncf(float x) {
+  const uint32_t b = wm_f32_bits(x);
+  const int e = int((b >> 23) & 0xffu) - 127;
+  if (e >= 23) return x;
+  if (e < 0) return wm_f32_from(b & 0x80000000u);
+  return wm_f32_from(b & ~((1u << (23 - e)) - 1u));
+}
+static inline double trunc(double x) {
+  const uint64_t b = wm_f64_bits(x);
+  const int e = int((b >> 52) & 0x7ffu) - 1023;
+  if (e >= 52) return x;
+  if (e < 0) return wm_f64_from(b & 0x8000000000000000uLL);
+  return wm_f64_from(b & ~((1uLL << (52 - e)) - 1uLL));
+}
+static inline float floorf(float x) {
+  const float t = truncf(x);
+  return x < t ? t - 1.0f : t;
+}
+static inline double floor(double x) {
+  const double t = trunc(x);
+  return x < t ? t - 1.0 : t;
+}
+static inline float ceilf(float x) {
+  const float t = truncf(x);
+  return x > t ? t + 1.0f : t;
+}
+static inline double ceil(double x) {
+  const double t = trunc(x);
+  return x > t ? t + 1.0 : t;
+}
+static inline float rintf(float x) {
+  if (!(fabsf(x) < 8388608.0f)) return x;
+  const float s = copysignf(8388608.0f, x);
+  return copysignf((x + s) - s, x);
+}
+static inline double rint(double x) {
+  if (!(fabs(x) < 4503599627370496.0)) return x;
+  const double s = copysign(4503599627370496.0, x);
+  return copysign((x + s) - s, x);
+}
+
+// CUDA's fminf/fmaxf (PTX min/max.f32): a NaN operand gives the other operand, and -0 < +0
+static inline float fminf(float a, float b) {
+  if (a != a) return b;
+  if (b != b) return a;
+  return a < b ? a : b < a ? b : (signbit(a) ? a : b);
+}
+static inline float fmaxf(float a, float b) {
+  if (a != a) return b;
+  if (b != b) return a;
+  return a > b ? a : b > a ? b : (signbit(a) ? b : a);
+}
+static inline double fmin(double a, double b) {
+  if (a != a) return b;
+  if (b != b) return a;
+  return a < b ? a : b < a ? b : (signbit(a) ? a : b);
+}
+static inline double fmax(double a, double b) {
+  if (a != a) return b;
+  if (b != b) return a;
+  return a > b ? a : b > a ? b : (signbit(a) ? b : a);
+}
+#else
 static inline float sqrtf(float x) { return __builtin_sqrtf(x); }
 static inline double sqrt(double x) { return __builtin_sqrt(x); }
 static inline float fabsf(float x) { return __builtin_fabsf(x); }
@@ -68,6 +159,7 @@ static inline float truncf(float x) { return __builtin_truncf(x); }
 static inline double trunc(double x) { return __builtin_trunc(x); }
 static inline float rintf(float x) { return __builtin_rintf(x); }
 static inline double rint(double x) { return __builtin_rint(x); }
+#endif
 
 static inline double sin(double x) { return wm_sin(x); }
 static inline double cos(double x) { return wm_cos(x); }
@@ -85,6 +177,7 @@ static inline double cosh(double x) { return wm_cosh(x); }
 static inline double tanh(double x) { return wm_tanh(x); }
 static inline double pow(double x, double y) { return wm_pow(x, y); }
 
+#if !(defined(_MSC_VER) && !defined(__clang__))
 static inline bool isfinite(float x) { return __builtin_isfinite(x); }
 static inline bool isfinite(double x) { return __builtin_isfinite(x); }
 static inline bool isnan(float x) { return __builtin_isnan(x); }
@@ -115,6 +208,7 @@ static inline double fmax(double a, double b) {
   if (b != b) return a;
   return a > b ? a : b > a ? b : (__builtin_signbit(a) ? b : a);
 }
+#endif
 
 namespace std {
 inline namespace microduck_shim {

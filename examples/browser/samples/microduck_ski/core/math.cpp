@@ -8,6 +8,18 @@
 // reduction with fdlibm's constants; the task's angles are a few radians). No libc: only compiler builtins, so the
 // native and the WebAssembly builds compute the same bits.
 #include <cstdint>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <cmath>
+#define __builtin_fabs(x) ::fabs(x)
+#define __builtin_copysign(x, y) ::copysign(x, y)
+#define __builtin_floor(x) ::floor(x)
+#define __builtin_rint(x) ::rint(x)
+#define __builtin_sqrt(x) ::sqrt(x)
+#define __builtin_isfinite(x) ::isfinite(x)
+#define __builtin_isinf(x) ::isinf(x)
+#define __builtin_signbit(x) ::signbit(x)
+#define __builtin_huge_val() (__builtin_bit_cast(double, 0x7ff0000000000000uLL))
+#endif
 
 namespace {
 

@@ -36,6 +36,10 @@ Rules the shape casts rely on:
 #include "bullet4/parallel/sort_data.h"
 #include "bullet4/shared/cuda_math.h"
 
+#if defined(_MSC_VER) && !defined(__CUDA_ARCH__)
+#include <intrin.h>
+#endif
+
 #ifdef __CUDACC__
 #define B4_BVHQ_HD __host__ __device__ __forceinline__
 #else
@@ -327,6 +331,11 @@ B4_BVHQ_HD void climbGroups(const TreeView& t, int leaf, unsigned groups, unsign
 		if (atomicAdd(&visits[parent], 1) == 0)
 			return;
 		groups |= atomicOr(&childGroups[2 * parent + 1 - side], 0u);
+#elif defined(_MSC_VER)
+		_InterlockedExchange(reinterpret_cast<volatile long*>(&childGroups[2 * parent + side]), (long)groups);
+		if (_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(&visits[parent]), 1) == 0)
+			return;
+		groups |= (unsigned)_InterlockedOr(reinterpret_cast<volatile long*>(&childGroups[2 * parent + 1 - side]), 0);
 #else
 		__atomic_store_n(&childGroups[2 * parent + side], groups, __ATOMIC_SEQ_CST);
 		if (__atomic_fetch_add(&visits[parent], 1, __ATOMIC_SEQ_CST) == 0)

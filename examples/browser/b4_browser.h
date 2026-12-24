@@ -223,7 +223,7 @@ private:
 	void endGraphicsCheck();
 	void chooseRenderer(bool pathTracer);  // the user's choice: kept, no more benchmarks
 	GraphicsCheck m_check = GraphicsCheck::Off;
-	bool m_checkVsync = false;    // VSync, once it is over
+	bool m_checkVsync = true;     // VSync, once it is over
 	bool m_checkOnStart = true;   // the next activation is a demo's start (not a reset)
 	std::string m_checkResult;
 	float m_ptProbeFps = 0.f, m_ptProbeScale = 1.f;

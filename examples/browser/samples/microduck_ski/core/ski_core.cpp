@@ -9,6 +9,14 @@
 #include "gen/snow.h"
 #include "gen/device.inc"
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define API extern "C"
+extern "C" {
+#define KERNEL(name) void tds_kernel_##name##_0_float(int, int, int, const float* const*, float* const*, float*, int)
+KERNEL(predict); KERNEL(articulation); KERNEL(advance); KERNEL(links);
+#include "gen/hill.inc"
+}
+#else
 #define API extern "C" __attribute__((visibility("default")))
 extern "C" {
 #define KERNEL(name) void tds_kernel_##name##_0_float(int, int, int, const float* const*, float* const*, float*, int)
@@ -17,6 +25,7 @@ KERNEL(predict); KERNEL(articulation); KERNEL(advance); KERNEL(links);
 #include "gen/hill.inc"
 #pragma GCC visibility pop
 }
+#endif
 
 namespace {
 constexpr int IN = (OBS + 3) / 4 * 4, OUT = 32, LAYERS = 4;               // (MMP_PPO: rows of whole float4s; 16 means, 16 deviations)
