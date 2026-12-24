@@ -3067,9 +3067,15 @@ size_t reduceManifolds(int capacity, const b4_cuContact4Data* contacts, const in
 	const int blocks = (capacity + kReduceBlock - 1) / kReduceBlock;
 	B4_LAUNCH(reduceMarkKernel, blocks, kReduceBlock, 0, stream)(capacity, contacts, gCount, max(threshold, 1), bodies,
 														 collidableFlags, outCount, reducedAt, bigStarts, numBig);
+#ifdef __EMSCRIPTEN__
+	B4_LAUNCH_COOP(reduceGroupsKernel, kReduceBlocks, 1, 0, stream)(capacity, contacts, gCount, bodies, h,
+																	min(max(cells, 1), kReduceMaxCells), outCount,
+																	reducedAt, bigStarts, numBig, scratch);
+#else
 	B4_LAUNCH_COOP(reduceGroupsKernel, kReduceBlocks, kReduceBlock, 0, stream)(capacity, contacts, gCount, bodies, h,
 																	min(max(cells, 1), kReduceMaxCells), outCount,
 																	reducedAt, bigStarts, numBig, scratch);
+#endif
 	cub::DeviceScan::ExclusiveSum(temp, tempBytes, outCount, offsets, capacity, stream);
 	B4_LAUNCH(reduceGatherKernel, blocks, kReduceBlock, 0, stream)(capacity, contacts, outCount, offsets, reducedAt, scratch,
 															 out, gOut);

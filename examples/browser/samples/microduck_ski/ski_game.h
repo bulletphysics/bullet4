@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The game: the demo until somebody plays, runs against the clock, the top 10 with its letters, watching a run, sending
-// it to the table that everybody shares. The C++ twin of main.js and input.js, without music, touch and video.
+// it to the table that everybody shares. The C++ twin of main.js and input.js (with "Whoops, Snow!" music).
 // The simulation goes on in steps of 20 ms, whatever the screen does.
 #pragma once
 
@@ -21,6 +21,7 @@ namespace b4
 namespace ski
 {
 class Scene;
+class Sound;
 
 struct Options
 {
@@ -37,6 +38,7 @@ class Game
 {
 public:
 	Game(Sim& sim, Scene* scene, Options options);  // scene: null without a window
+	~Game();
 
 	// name: left, right, up, down, jump, boost, throw, q, e, quit, enter, back, restart, new, camera, mode, initials; or
 	// a letter while you enter yours. False: the game has no use for it now
@@ -81,6 +83,7 @@ private:
 	Options m_options;
 	Top10 m_top;
 	std::unique_ptr<Board> m_board;
+	std::unique_ptr<Sound> m_sound;
 	std::shared_ptr<int> m_alive = std::make_shared<int>(0);  // answers from the net that come too late find it gone
 	bool m_shared = false;                                    // the shared table is there
 	std::string m_picked = "week", m_passing = "week", m_mode, m_boardMode;

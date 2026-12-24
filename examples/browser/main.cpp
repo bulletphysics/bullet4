@@ -15,7 +15,14 @@ void registerBuiltinExamples();
 int main(int argc, char** argv)
 {
 	b4::registerBuiltinExamples();
+#ifdef __EMSCRIPTEN__
+	// Keep ExampleBrowser alive after main() returns to the Emscripten rAF loop
+	// (under -fwasm-exceptions, stack unwinding destroys locals in main()).
+	static auto* g_browser = new b4::ExampleBrowser();
+	b4::ExampleBrowser& browser = *g_browser;
+#else
 	b4::ExampleBrowser browser;
+#endif
 	browser.addBuiltinExamples();
 
 	b4::BrowserOptions opts;

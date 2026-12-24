@@ -1,9 +1,9 @@
 # Microduck downhill ski
 
 The game of [metamorphysics.ai](https://metamorphysics.ai) as a sample of the Example Browser: the same simulation,
-policy, hills, rules, meshes, camera, on-screen display and shared top 10. The browser's OpenGL 3 rasterizer draws it, or
-its path tracer (P). Light and shadows are theirs, so the shading differs a little from the web page's. No sound, no
-video export.
+policy, hills, rules, meshes, camera, on-screen display, `"Whoops, Snow!"` soundtrack, and shared top 10. The browser's
+OpenGL 3 rasterizer draws it, or its path tracer (P). Light and shadows are theirs, so the shading differs a little from
+the web page's. No video export.
 
 | Key | |
 |---|---|
@@ -13,7 +13,7 @@ video export.
 | Up / Down, Q / E | flip and spin in the air |
 | F | throw a snowball |
 | Shift, B | boost, with a present |
-| R, N, M, C | restart, another hill, one fall and you're out, camera |
+| R, N, M, C, T | restart, another hill, one fall and you're out, camera, music on/off |
 | Enter, I | your three letters |
 | Esc | the demo; there: quit |
 | Tab, P | the browser's panels, the path tracer |
@@ -39,7 +39,7 @@ it again and takes it only if every bit is the same. So **do not change** anythi
 | `core/` | the simulation, unchanged from the web game |
 | `ski_sim` | C++ interface to it, the rules, one run, the replay text, the pilot |
 | `ski_scene` | everything you see on the hill, and the camera |
-| `ski_page`, `ski_board`, `ski_game` | the display and tables, the shared table, the game itself |
+| `ski_page`, `ski_board`, `ski_sound`, `ski_game` | the display and tables, the shared table, `"Whoops, Snow!"` synth, the game itself |
 | `data/` | the policy, the first table, the shared table's address |
 
 ## Licence of the meshes

@@ -5032,7 +5032,12 @@ void colourRobots(const Tables& tables, const SolveRecord* records, const int* r
 	if (n <= 0)
 		return;
 	static const char* forced = getenv("B4_COLOUR_BLOCKS");
+#ifdef __EMSCRIPTEN__
+	(void)forced;
+	const bool many = true;
+#else
 	const bool many = forced ? strcmp(forced, "1") != 0 : n > kSingleBlockColourRobots;
+#endif
 	if (!many)
 	{
 		B4_LAUNCH_COOP(colourRobotsKernel, 1, kColourThreads, 0, stream)(tables, records, rangeStart, rangeEnd, constraints, masses,

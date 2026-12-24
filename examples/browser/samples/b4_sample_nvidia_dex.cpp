@@ -732,7 +732,6 @@ private:
 	{
 		m_dexRootDir.clear();
 		m_dexPolicyDir.clear();
-#if !defined(__EMSCRIPTEN__)
 		namespace fs = std::filesystem;
 		std::vector<fs::path> rootCandidates;
 		if (const char* env = std::getenv("MMP_DEX_ROOT"); env && env[0]) rootCandidates.push_back(fs::path(env));
@@ -742,6 +741,7 @@ private:
 			rootCandidates.push_back(fs::path(ctx.assetsDir) / "dex");
 			rootCandidates.push_back(fs::path(ctx.assetsDir) / "MMP_Dex");
 		}
+#if !defined(__EMSCRIPTEN__)
 		if (!ctx.dataDir.empty())
 		{
 			fs::path p(ctx.dataDir);
@@ -755,6 +755,7 @@ private:
 			rootCandidates.push_back(fs::path(home) / "dev" / "final" / "metamorphysics_web" / "docs" / "data" / "dex");
 			rootCandidates.push_back(fs::path(home) / "dev" / "MMP_Dex");
 		}
+#endif
 		auto hasPolicyPack = [](const fs::path& dir) {
 			std::error_code ec;
 			const bool hasGeo = fs::is_regular_file(dir / "fmb_geometry.bin", ec);
@@ -791,9 +792,6 @@ private:
 				if (m_dexPolicyDir.empty()) m_dexPolicyDir = c.string();
 			}
 		}
-#else
-		(void)ctx;
-#endif
 	}
 
 	void applyDexCamera(ExampleScene& scene, bool closeup)

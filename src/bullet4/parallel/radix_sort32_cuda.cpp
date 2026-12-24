@@ -174,6 +174,11 @@ unsigned long long b4_RadixSort32CUDA::workBuffersKey() const
 void b4_RadixSort32CUDA::execute(b4_CudaArray<b4_SortData>& keyValuesInOut, int sortBits)
 {
 	int originalSize = keyValuesInOut.size();
+#ifdef __EMSCRIPTEN__
+	if (originalSize > 1)
+		executeHost(keyValuesInOut, sortBits);
+	return;
+#endif
 	if (originalSize <= b4_cuda::B4_RADIX_BLOCK_SORT_MAX)
 	{
 		//	(in one block, one launch)
@@ -293,6 +298,10 @@ void b4_RadixSort32CUDA::executeMostlySmall(b4_CudaArray<b4_SortData>& keyValues
 	const int capacity = keyValuesInOut.size();
 	b4_Assert(capacity % DATA_ALIGNMENT == 0);
 	b4_Assert((sortBits & 0x7) == 0);  // an even number of passes leaves the result in keyValuesInOut
+#ifdef __EMSCRIPTEN__
+	execute(keyValuesInOut, gN, sortBits);
+	return;
+#endif
 	if (capacity <= b4_cuda::B4_RADIX_BLOCK_SORT_MAX)
 	{
 		execute(keyValuesInOut, gN, sortBits);
@@ -333,6 +342,40 @@ void b4_RadixSort32CUDA::execute(b4_CudaArray<b4_SortData>& keyValuesInOut, cons
 	b4_Assert((sortBits & 0x7) == 0);  // an even number of passes leaves the result in keyValuesInOut
 	if (!capacity)
 		return;
+#ifdef __EMSCRIPTEN__
+	{
+		int n = gN ? *gN : capacity;
+		if (n > capacity) n = capacity;
+		if (n <= 1) return;
+		m_workBuffer3->resize(n);
+		b4_SortData* srcPtr = keyValuesInOut.getDeviceBuffer();
+		b4_SortData* dstPtr = m_workBuffer3->getDeviceBuffer();
+		int passes = 0;
+		for (int bit = 0; bit < sortBits; bit += 8)
+		{
+			int count[256] = {};
+			for (int i = 0; i < n; ++i)
+				count[(srcPtr[i].m_key >> bit) & 255u]++;
+			int sum = 0;
+			for (int b = 0; b < 256; ++b)
+			{
+				const int c = count[b];
+				count[b] = sum;
+				sum += c;
+			}
+			for (int i = 0; i < n; ++i)
+				dstPtr[count[(srcPtr[i].m_key >> bit) & 255u]++] = srcPtr[i];
+			b4_Swap(srcPtr, dstPtr);
+			++passes;
+		}
+		if (passes & 1)
+		{
+			b4_SortData* out = keyValuesInOut.getDeviceBuffer();
+			for (int i = 0; i < n; ++i) out[i] = srcPtr[i];
+		}
+		return;
+	}
+#endif
 	if (capacity <= b4_cuda::B4_RADIX_BLOCK_SORT_MAX)
 	{
 		//	(in one block, one launch)

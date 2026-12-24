@@ -1643,7 +1643,15 @@ void ExampleBrowser::drawLeftDockedPanel(float topY)
 		ImGui::SliderInt("Substeps", &m_solver.substeps, 1, 16);
 		ImGui::SliderInt("Push iters", &m_solver.pushIterations, 1, 8);
 		ImGui::SliderInt("Relax iters", &m_solver.relaxIterations, 0, 8);
-#ifdef B4_CPU
+#if defined(__EMSCRIPTEN__)
+		const char* bps[] = {"SAP", "DBVH (CPU)"};
+		int bpIdx = (m_solver.broadphase == 0) ? 0 : 1;
+		if (ImGui::Combo("Broadphase", &bpIdx, bps, 2))
+		{
+			m_solver.broadphase = (bpIdx == 0) ? 0 : 2;
+			restartExample();
+		}
+#elif defined(B4_CPU)
 		const char* bps[] = {"SAP", "LBVH", "DBVH (CPU)"};
 		if (ImGui::Combo("Broadphase", &m_solver.broadphase, bps, 3)) restartExample();
 #else
@@ -2232,7 +2240,7 @@ int ExampleBrowser::run(const BrowserOptions& opts)
 			auto* self = static_cast<ExampleBrowser*>(arg);
 			self->tick();
 		},
-		this, 0, true);
+		this, 0, false);
 	return 0;
 #else
 	double simMsSum = 0.0;

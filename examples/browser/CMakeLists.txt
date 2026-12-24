@@ -32,6 +32,7 @@ target_include_directories(b4_example_browser
 )
 if(EMSCRIPTEN)
   target_link_libraries(b4_example_browser PUBLIC dear_imgui bullet4_io)
+  target_compile_definitions(b4_example_browser PUBLIC B4_CPU=1)
 else()
   target_link_libraries(b4_example_browser PUBLIC opengl_window dear_imgui bullet4_io)
   if(NOT B4_CPU)
@@ -40,7 +41,7 @@ else()
     target_include_directories(b4_example_browser PRIVATE "${B4_EXAMPLES_ROOT}/common" "${B4_EXAMPLES_ROOT}/../src")
     target_link_libraries(b4_example_browser PRIVATE CUDA::cudart)
   else()
-    target_compile_definitions(b4_example_browser PRIVATE B4_CPU=1)
+    target_compile_definitions(b4_example_browser PUBLIC B4_CPU=1)
   endif()
 endif()
 
@@ -96,7 +97,7 @@ if(NOT EMSCRIPTEN AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" OR MSVC))
   endif()
   list(APPEND _B4_BUILTIN_SAMPLE_SOURCES
     samples/b4_sample_microduck_ski.cpp samples/microduck_ski/ski_game.cpp samples/microduck_ski/ski_scene.cpp
-    samples/microduck_ski/ski_page.cpp samples/microduck_ski/ski_board.cpp)
+    samples/microduck_ski/ski_page.cpp samples/microduck_ski/ski_board.cpp samples/microduck_ski/ski_sound.cpp)
 endif()
 
 # Cross-platform Wuji Hand 2 CPU core (verbatim hand_task.cu + tds_bake + pre-trained policy from wuji_data.bin).
@@ -121,6 +122,13 @@ add_library(b4_builtin_samples STATIC ${_B4_BUILTIN_SAMPLE_SOURCES})
 target_link_libraries(b4_builtin_samples PUBLIC wuji_cpu_core)
 if(TARGET microduck_ski)
   target_link_libraries(b4_builtin_samples PUBLIC microduck_ski)
+  if(WIN32)
+    target_link_libraries(b4_builtin_samples PRIVATE winmm)
+  elseif(APPLE)
+    target_link_libraries(b4_builtin_samples PRIVATE "-framework AudioToolbox")
+  elseif(UNIX)
+    target_link_libraries(b4_builtin_samples PRIVATE ${CMAKE_DL_LIBS})
+  endif()
   target_compile_definitions(b4_builtin_samples PRIVATE B4_HAVE_MICRODUCK_SKI=1 B4_MICRODUCK_SKI_DATA="${_B4_SKI}/data")
 endif()
 set_target_properties(b4_builtin_samples PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -243,8 +251,12 @@ target_compile_definitions(b4_builtin_samples PRIVATE B4_HAVE_DEX_EVAL=1)
 if(B4_CPU)
   target_compile_definitions(b4_builtin_samples PRIVATE B4_CPU=1)
 endif()
-if(EXISTS "${_B4_GEAR_ARCHIVE}" AND NOT EMSCRIPTEN)
-  target_compile_definitions(b4_builtin_samples PRIVATE B4_GEAR_ASSET_DIR="${_B4_GEAR_DIR}")
+if(EXISTS "${_B4_GEAR_ARCHIVE}")
+  if(EMSCRIPTEN)
+    target_compile_definitions(b4_builtin_samples PRIVATE B4_GEAR_ASSET_DIR="/data/gear_asset")
+  else()
+    target_compile_definitions(b4_builtin_samples PRIVATE B4_GEAR_ASSET_DIR="${_B4_GEAR_DIR}")
+  endif()
 endif()
 
 # Standalone Bullet 4 Example Browser executable (native desktop or WebAssembly webpage).
@@ -253,13 +265,20 @@ target_link_libraries(bullet4_example_browser PRIVATE b4_builtin_samples b4_exam
 
 if(EMSCRIPTEN)
   set_target_properties(bullet4_example_browser PROPERTIES SUFFIX ".html")
-  target_link_options(bullet4_example_browser PRIVATE
-    --shell-file "${B4_BROWSER_ROOT}/web/index.html"
+  set(_B4_WEB_LINK_OPTS
+    "SHELL:--shell-file ${B4_BROWSER_ROOT}/web/index.html"
     -sUSE_WEBGL2=1
     -sFULL_ES3=1
+    -sFETCH=1
     -sALLOW_MEMORY_GROWTH=1
     -sINITIAL_MEMORY=128MB
-    -sSTACK_SIZE=4MB
-    --preload-file "${B4_EXAMPLES_ROOT}/nist_nutbolt/data@/data/nist_nutbolt"
+    -sMAXIMUM_MEMORY=1GB
+    -sSTACK_SIZE=8MB
+    -sEXPORTED_RUNTIME_METHODS=ccall,cwrap
+    "SHELL:--preload-file ${B4_EXAMPLES_ROOT}/nist_nutbolt/data@/data/nist_nutbolt"
   )
+  if(EXISTS "${_B4_GEAR_DIR}")
+    list(APPEND _B4_WEB_LINK_OPTS "SHELL:--preload-file ${_B4_GEAR_DIR}@/data/gear_asset")
+  endif()
+  target_link_options(bullet4_example_browser PRIVATE ${_B4_WEB_LINK_OPTS})
 endif()

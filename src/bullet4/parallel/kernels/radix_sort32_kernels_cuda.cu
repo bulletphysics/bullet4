@@ -887,7 +887,49 @@ __global__ void __launch_bounds__(512) blockSortDataKernel(SortDataCL* data, int
 
 void BlockSortDataKernel(SortDataCL* data, int n, const int* gN, int sortBits, cudaStream_t stream, int skipAbove)
 {
+#ifdef __EMSCRIPTEN__
+	(void)stream;
+	if (gN)
+	{
+		if (*gN > skipAbove)
+			return;
+		if (*gN < n)
+			n = *gN;
+	}
+	if (n <= 1)
+		return;
+	if (n > B4_RADIX_BLOCK_SORT_MAX)
+		n = B4_RADIX_BLOCK_SORT_MAX;
+	static SortDataCL scratch[B4_RADIX_BLOCK_SORT_MAX];
+	SortDataCL* src = data;
+	SortDataCL* dst = scratch;
+	int passes = 0;
+	for (int bit = 0; bit < sortBits; bit += 8)
+	{
+		int count[256] = {};
+		for (int i = 0; i < n; ++i)
+			count[(src[i].m_key >> bit) & 255u]++;
+		int sum = 0;
+		for (int b = 0; b < 256; ++b)
+		{
+			const int c = count[b];
+			count[b] = sum;
+			sum += c;
+		}
+		for (int i = 0; i < n; ++i)
+			dst[count[(src[i].m_key >> bit) & 255u]++] = src[i];
+		SortDataCL* tmp = src;
+		src = dst;
+		dst = tmp;
+		++passes;
+	}
+	if (passes & 1)
+		for (int i = 0; i < n; ++i)
+			data[i] = src[i];
+	return;
+#else
 	B4_LAUNCH_COOP(blockSortDataKernel, 1, 512, 0, stream)(data, n, gN, sortBits, skipAbove);
+#endif
 }
 
 void PadSortDataKernel(SortDataCL* data, const int* gN, int capacity, cudaStream_t stream)

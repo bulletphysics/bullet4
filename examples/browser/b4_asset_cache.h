@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -215,7 +216,7 @@ public:
 	uint64_t activeFileBytes() const
 	{
 #ifdef __EMSCRIPTEN__
-		return 0;
+		return m_activeWebBytes.load();
 #else
 		std::string p;
 		{
@@ -246,7 +247,9 @@ public:
 	{
 		if (!customAssetsDir.empty()) return customAssetsDir;
 		if (const char* env = std::getenv("B4_ASSETS_DIR"); env && env[0]) return std::string(env);
-#ifdef _WIN32
+#ifdef __EMSCRIPTEN__
+		return "/bullet4_assets";
+#elif defined(_WIN32)
 		if (const char* lad = std::getenv("LOCALAPPDATA"); lad && lad[0])
 			return std::string(lad) + "\\bullet4_assets";
 		return ".bullet4_assets";
@@ -257,21 +260,16 @@ public:
 #endif
 	}
 
-	// Try to load files synchronously from local cache or sibling dev trees (never touches network).
+	// Try to load files synchronously from local cache (or Emscripten MEMFS) or sibling dev trees (never touches network).
 	bool tryLoadLocal(const std::vector<std::string>& relPaths, const std::string& dataDir = "",
 					  const std::string& assetsDir = "")
 	{
-#ifdef __EMSCRIPTEN__
-		(void)relPaths;
-		(void)dataDir;
-		(void)assetsDir;
-		return false;
-#else
 		namespace fs = std::filesystem;
 		std::vector<fs::path> roots;
 		if (!assetsDir.empty()) roots.push_back(fs::path(assetsDir));
 		if (const char* env = std::getenv("B4_ASSETS_DIR"); env && env[0]) roots.push_back(fs::path(env));
 		roots.push_back(fs::path(cacheRoot()));
+#ifndef __EMSCRIPTEN__
 		if (!dataDir.empty())
 		{
 			fs::path p(dataDir);
@@ -279,6 +277,9 @@ public:
 			roots.push_back(p / ".." / ".." / "final" / "metamorphysics_web" / "docs" / "data");
 			roots.push_back(p / ".." / ".." / "metamorphysics_web" / "docs" / "data");
 		}
+#else
+		(void)dataDir;
+#endif
 
 		for (const auto& root : roots)
 		{
@@ -318,7 +319,6 @@ public:
 			}
 		}
 		return false;
-#endif
 	}
 
 	// Start a non-blocking download of `relPaths` from metamorphysics_web/docs/data/.
@@ -347,55 +347,14 @@ public:
 		}
 
 #ifdef __EMSCRIPTEN__
-		m_webPending = int(relPaths.size());
-		m_webFailed = false;
-		for (const auto& rel : relPaths)
-		{
-			struct WebReq
-			{
-				AssetFetcher* self;
-				std::string rel;
-			};
-			auto* req = new WebReq{this, rel};
-			emscripten_fetch_attr_t attr;
-			emscripten_fetch_attr_init(&attr);
-			std::strcpy(attr.requestMethod, "GET");
-			attr.attributes = EMSCRIPTEN_FETCH_LOAD_TO_MEMORY;
-			attr.userData = req;
-			attr.onsuccess = [](emscripten_fetch_t* f) {
-				auto* r = static_cast<WebReq*>(f->userData);
-				if (r && r->self)
-				{
-					std::lock_guard<std::mutex> lk(r->self->m_mu);
-					const auto* ptr = reinterpret_cast<const uint8_t*>(f->data);
-					r->self->m_files[r->rel].assign(ptr, ptr + f->numBytes);
-					if (--r->self->m_webPending <= 0)
-					{
-						r->self->m_status = r->self->m_webFailed ? "Download failed" : "Assets ready";
-						r->self->m_state.store(r->self->m_webFailed ? State::Failed : State::Ready);
-					}
-				}
-				delete r;
-				emscripten_fetch_close(f);
-			};
-			attr.onerror = [](emscripten_fetch_t* f) {
-				auto* r = static_cast<WebReq*>(f->userData);
-				if (r && r->self)
-				{
-					std::lock_guard<std::mutex> lk(r->self->m_mu);
-					r->self->m_webFailed = true;
-					if (--r->self->m_webPending <= 0)
-					{
-						r->self->m_status = "Download failed (network/CORS)";
-						r->self->m_state.store(State::Failed);
-					}
-				}
-				delete r;
-				emscripten_fetch_close(f);
-			};
-			const std::string url = std::string(kDefaultWebBase) + "/" + rel;
-			emscripten_fetch(&attr, url.c_str());
-		}
+		auto job = std::make_shared<WebJob>();
+		job->self = this;
+		job->relPaths = relPaths;
+		job->root = cacheRoot(assetsDir);
+		job->keepInMemory = keepInMemory;
+		m_webJob = job;
+		m_activeWebBytes.store(0);
+		startNextWebFile(job, 0, false);
 #else
 		const std::string root = cacheRoot(assetsDir);
 		m_worker = std::thread([this, relPaths, root, keepInMemory]() {
@@ -487,7 +446,14 @@ public:
 	void cancel()
 	{
 		m_cancel.store(true);
-#ifndef __EMSCRIPTEN__
+#ifdef __EMSCRIPTEN__
+		if (m_webJob)
+		{
+			m_webJob->cancelled.store(true);
+			m_webJob.reset();
+		}
+		m_activeWebBytes.store(0);
+#else
 		if (m_worker.joinable()) m_worker.join();
 #endif
 		m_cancel.store(false);
@@ -495,6 +461,176 @@ public:
 	}
 
 private:
+#ifdef __EMSCRIPTEN__
+	struct WebJob
+	{
+		AssetFetcher* self = nullptr;
+		std::vector<std::string> relPaths;
+		std::string root;
+		bool keepInMemory = true;
+		std::atomic<bool> cancelled{false};
+	};
+
+	static void startNextWebFile(std::shared_ptr<WebJob> job, size_t idx, bool useFallback)
+	{
+		namespace fs = std::filesystem;
+		if (!job || job->cancelled.load()) return;
+		AssetFetcher* self = job->self;
+		const size_t total = job->relPaths.size();
+
+		// Skip files already cached in Emscripten MEMFS
+		while (idx < total)
+		{
+			const std::string& rel = job->relPaths[idx];
+			const fs::path dst = fs::path(job->root) / rel;
+			std::error_code ec;
+			if (fs::is_regular_file(dst, ec) && fs::file_size(dst, ec) > 0)
+			{
+				if (job->keepInMemory)
+				{
+					std::ifstream in(dst, std::ios::binary | std::ios::ate);
+					const std::streamsize sz = in ? static_cast<std::streamsize>(in.tellg()) : 0;
+					if (sz > 0)
+					{
+						in.seekg(0, std::ios::beg);
+						std::vector<uint8_t> buf(static_cast<size_t>(sz));
+						if (in.read(reinterpret_cast<char*>(buf.data()), sz))
+						{
+							std::lock_guard<std::mutex> lk(self->m_mu);
+							self->m_files[rel] = std::move(buf);
+						}
+					}
+				}
+				++idx;
+				self->m_completedFiles.store(int(idx));
+				self->m_progress.store(float(idx) / float(std::max<size_t>(1u, total)));
+				continue;
+			}
+			break;
+		}
+
+		if (idx >= total)
+		{
+			self->m_activeWebBytes.store(0);
+			self->m_completedFiles.store(int(total));
+			self->m_progress.store(1.f);
+			std::lock_guard<std::mutex> lk(self->m_mu);
+			self->m_status = "Assets ready (cached in browser memory)";
+			self->m_state.store(State::Ready);
+			return;
+		}
+
+		const std::string& rel = job->relPaths[idx];
+		self->m_activeWebBytes.store(0);
+		self->m_completedFiles.store(int(idx));
+		self->m_progress.store(float(idx) / float(std::max<size_t>(1u, total)));
+		{
+			std::lock_guard<std::mutex> lk(self->m_mu);
+			self->m_status = "Downloading " + rel + " (" + std::to_string(idx + 1) + "/" + std::to_string(total) + ")...";
+		}
+
+		struct WebReq
+		{
+			std::shared_ptr<WebJob> job;
+			size_t idx = 0;
+			bool usedFallback = false;
+		};
+		auto* req = new WebReq{job, idx, useFallback};
+		emscripten_fetch_attr_t attr;
+		emscripten_fetch_attr_init(&attr);
+		std::strcpy(attr.requestMethod, "GET");
+		attr.attributes = EMSCRIPTEN_FETCH_LOAD_TO_MEMORY;
+		attr.userData = req;
+		attr.onprogress = [](emscripten_fetch_t* f) {
+			auto* r = static_cast<WebReq*>(f->userData);
+			if (!r || !r->job || r->job->cancelled.load()) return;
+			AssetFetcher* s = r->job->self;
+			s->m_activeWebBytes.store(static_cast<uint64_t>(f->dataOffset + f->numBytes));
+			if (f->totalBytes > 0)
+			{
+				const float frac = std::min(1.f, float(f->dataOffset + f->numBytes) / float(f->totalBytes));
+				const float totalF = float(std::max<size_t>(1u, r->job->relPaths.size()));
+				s->m_progress.store((float(r->idx) + frac) / totalF);
+			}
+		};
+		attr.onsuccess = [](emscripten_fetch_t* f) {
+			auto* r = static_cast<WebReq*>(f->userData);
+			if (r && r->job && !r->job->cancelled.load())
+			{
+				AssetFetcher* s = r->job->self;
+				const std::string& relPath = r->job->relPaths[r->idx];
+				const fs::path dst = fs::path(r->job->root) / relPath;
+				std::error_code ec;
+				fs::create_directories(dst.parent_path(), ec);
+				std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+				const bool wrote = out && (f->numBytes == 0 ||
+										   bool(out.write(reinterpret_cast<const char*>(f->data),
+														  static_cast<std::streamsize>(f->numBytes))));
+				out.close();
+				if (!wrote || f->numBytes == 0)
+				{
+					fs::remove(dst, ec);
+					if (!r->usedFallback)
+					{
+						auto j = r->job;
+						const size_t i = r->idx;
+						delete r;
+						emscripten_fetch_close(f);
+						startNextWebFile(j, i, true);
+						return;
+					}
+					std::lock_guard<std::mutex> lk(s->m_mu);
+					s->m_status = "Download failed for " + relPath;
+					s->m_state.store(State::Failed);
+				}
+				else
+				{
+					if (r->job->keepInMemory)
+					{
+						const auto* ptr = reinterpret_cast<const uint8_t*>(f->data);
+						std::lock_guard<std::mutex> lk(s->m_mu);
+						s->m_files[relPath].assign(ptr, ptr + f->numBytes);
+					}
+					auto j = r->job;
+					const size_t nextIdx = r->idx + 1;
+					delete r;
+					emscripten_fetch_close(f);
+					startNextWebFile(j, nextIdx, false);
+					return;
+				}
+			}
+			delete r;
+			emscripten_fetch_close(f);
+		};
+		attr.onerror = [](emscripten_fetch_t* f) {
+			auto* r = static_cast<WebReq*>(f->userData);
+			if (r && r->job && !r->job->cancelled.load())
+			{
+				if (!r->usedFallback)
+				{
+					auto j = r->job;
+					const size_t i = r->idx;
+					delete r;
+					emscripten_fetch_close(f);
+					startNextWebFile(j, i, true);
+					return;
+				}
+				AssetFetcher* s = r->job->self;
+				std::lock_guard<std::mutex> lk(s->m_mu);
+				s->m_status = "Download failed for " + r->job->relPaths[r->idx] + " (HTTP " +
+							  std::to_string(f->status) + ")";
+				s->m_state.store(State::Failed);
+			}
+			delete r;
+			emscripten_fetch_close(f);
+		};
+		// Try same-origin ../data/ first (instant on metamorphysics.ai/browser/ & local http.server),
+		// then fall back to raw.githubusercontent.com if not hosted alongside docs/data/.
+		const std::string url = useFallback ? (std::string(kDefaultWebBase) + "/" + rel) : ("../data/" + rel);
+		emscripten_fetch(&attr, url.c_str());
+	}
+#endif
+
 	mutable std::mutex m_mu;
 	std::atomic<State> m_state{State::Idle};
 	std::atomic<bool> m_cancel{false};
@@ -505,8 +641,8 @@ private:
 	std::string m_activeTmpPath;
 	std::map<std::string, std::vector<uint8_t>> m_files;
 #ifdef __EMSCRIPTEN__
-	int m_webPending = 0;
-	bool m_webFailed = false;
+	std::atomic<uint64_t> m_activeWebBytes{0};
+	std::shared_ptr<WebJob> m_webJob;
 #else
 	std::thread m_worker;
 #endif

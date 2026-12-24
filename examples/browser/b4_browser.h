@@ -35,7 +35,11 @@ struct BrowserOptions
 	bool autoScale = true;         // choose it, so that the GPU keeps up with targetFps (T key or --target-fps)
 	float targetFps = 60.0f;
 	float minTraceScale = 0.33f;   // autoScale goes no lower
+#ifdef __EMSCRIPTEN__
+	float fontScale = 1.15f;  // CSS pixels already scale by devicePixelRatio in WebHost
+#else
 	float fontScale = 2.0f;
+#endif
 	int theme = 0;  // 0 = Studio Dark, 1 = Studio Light
 	bool vsync = true;
 	int maxInstances = 128 * 1024;  // room for instances at startup (64 bytes each); grows when a scene needs more

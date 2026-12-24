@@ -22,9 +22,7 @@
 #include "imgui.h"
 #include "bullet4/rigidbody/gpu_articulations_cuda.h"
 
-#if !defined(__EMSCRIPTEN__)
 #include "stb_image/stb_image.h"
-#endif
 
 #if !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 #include <cuda_runtime.h>
@@ -388,7 +386,6 @@ std::vector<unsigned char> generateDieFaceRGB(int size, Vec3 baseColor)
 
 int loadPngTexture(ExampleScene& scene, const std::string& path, Vec3 fallbackColor)
 {
-#if !defined(__EMSCRIPTEN__)
 	int w = 0, h = 0, comp = 0;
 	unsigned char* data = stbi_load(path.c_str(), &w, &h, &comp, 3);
 	if (data)
@@ -397,9 +394,6 @@ int loadPngTexture(ExampleScene& scene, const std::string& path, Vec3 fallbackCo
 		stbi_image_free(data);
 		if (tex >= 0) return tex;
 	}
-#else
-	(void)path;
-#endif
 	const auto rgb = generateDieFaceRGB(128, fallbackColor);
 	return scene.registerTexture(rgb.data(), 128, 128, true);
 }
@@ -783,7 +777,6 @@ private:
 	void locateWujiResources(const ExampleContext& ctx)
 	{
 		m_wujiDocsDir.clear();
-#if !defined(__EMSCRIPTEN__)
 		namespace fs = std::filesystem;
 		std::vector<fs::path> docCandidates;
 		if (const char* env = std::getenv("B4_WUJI_DATA_DIR"); env && env[0]) docCandidates.push_back(fs::path(env));
@@ -791,6 +784,7 @@ private:
 			docCandidates.push_back(fs::path(env) / "docs" / "wuji");
 		docCandidates.push_back(fs::path(AssetFetcher::cacheRoot(ctx.assetsDir)) / "wuji");
 		if (!ctx.assetsDir.empty()) docCandidates.push_back(fs::path(ctx.assetsDir) / "wuji");
+#if !defined(__EMSCRIPTEN__)
 		if (!ctx.dataDir.empty())
 		{
 			fs::path p(ctx.dataDir);
@@ -805,6 +799,7 @@ private:
 			docCandidates.push_back(fs::path(home) / "dev" / "metamorphysics" / "docs" / "wuji");
 			docCandidates.push_back(fs::path(home) / ".cache" / "bullet4_assets" / "wuji");
 		}
+#endif
 		for (const auto& c : docCandidates)
 		{
 			std::error_code ec;
@@ -815,9 +810,6 @@ private:
 				break;
 			}
 		}
-#else
-		(void)ctx;
-#endif
 	}
 
 	void applyWujiCamera(ExampleScene& scene, bool closeup)

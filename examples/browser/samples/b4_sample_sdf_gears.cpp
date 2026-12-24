@@ -268,8 +268,13 @@ public:
 		p.addInt("Copies Behind (Z)", 4, 0, 40, true, "Extra depth layers linked by violet twin-gear shafts");
 		p.addInt("Copies Above (Y)", 4, 0, 40, true, "Extra stacked boards linked by gold idler gears");
 #endif
+#if defined(__EMSCRIPTEN__)
+		p.addCombo("Collision", {"Convex Compound (41 hulls)"}, 0, true,
+				   "Tooth collision: native 41-hull convex prism decomposition (SDF-DCD uses native warp fibers)");
+#else
 		p.addCombo("Collision", {"SDF-DCD (voxel grid)", "Convex Compound (41 hulls)"}, 0, true,
 				   "Tooth collision: Giles & Andrews 2026 SDF-DCD or native 41-hull convex prism decomposition");
+#endif
 		p.addBool("Motorize Gear 0", true, false,
 				  "Drive ONLY Gear 0 (red crank); every other gear is unmotorized and driven purely by tooth contacts");
 		p.addFloat("Motor Speed (rad/s)", 1.5f, -5.0f, 5.0f, false, "Target angular velocity of motorized Gear 0");
@@ -313,7 +318,11 @@ public:
 		m_count = count;
 		m_behind = behind;
 		m_above = above;
+#if defined(__EMSCRIPTEN__)
+		m_useSdf = false;
+#else
 		m_useSdf = (ctx.params->getInt("Collision", 0) == 0) && m_asset.hasSdfGrid;
+#endif
 
 		// Exact sdf_gear_board.py layout:
 		//   - Two serpentine rows per board: row 0 left-to-right, row 1 right-to-left.
@@ -413,7 +422,9 @@ public:
 		while (1LL * grid[0] * grid[1] * grid[2] > 65536)
 			*std::max_element(grid, grid + 3) /= 2;
 		m_pipeline->setSolverGridDimensions(grid[0], grid[1], grid[2]);
+#ifndef __EMSCRIPTEN__
 		m_pipeline->getArticulations()->setColouring(b4_GpuArticulationsCUDA::COLOURING_CELLS);
+#endif
 		m_pipeline->getArticulations()->setResponseEverySubstep(false);
 #ifndef B4_CPU
 		m_pipeline->setUseCudaGraph(true);

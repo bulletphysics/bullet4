@@ -70,6 +70,10 @@ inline Vec3 quatRotate(Quat q, Vec3 v)
 
 inline b4_GpuBroadphaseInterfaceCUDA* createBroadphase(int mode, cudaStream_t stream)
 {
+#ifdef __EMSCRIPTEN__
+	// LBVH uses cooperative radix-sort kernels that require fibers; use DBVH on WebAssembly.
+	if (mode == 1) mode = 2;
+#endif
 #ifdef B4_CPU
 	if (mode == 2) return new b4_DynamicBvhBroadphase(stream);
 #endif

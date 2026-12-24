@@ -101,7 +101,7 @@ public:
 	const char* helpText() const override
 	{
 		return "Arrows or WASD: carve and brake. Space: hold, let go to jump. In the air: Up/Down flip, Q/E spin. F: snowball. "
-			   "Shift: boost, with a present. R: restart. N: another hill. M: one fall. C: camera. Esc: demo. P: path tracer. Tab: panels.";
+			   "Shift: boost, with a present. R: restart. N: another hill. M: one fall. C: camera. T: music. Esc: demo. P: path tracer. Tab: panels.";
 	}
 
 private:

@@ -5,6 +5,7 @@
 
 #include "ski_json.h"
 #include "ski_scene.h"
+#include "ski_sound.h"
 
 #include <algorithm>
 #include <cmath>
@@ -82,6 +83,7 @@ const char* letterKey(int c)
 		case 'c': return "camera";
 		case 'm': return "mode";
 		case 'i': return "initials";
+		case 't': return "tune";
 		default: return nullptr;
 	}
 }
@@ -93,6 +95,7 @@ Game::Game(Sim& sim, Scene* scene, Options options)
 	if (m_options.seed >= 0) m_home = uint32_t(m_options.seed);
 	m_seed = m_home;
 	m_stage = std::max(1, m_options.stage);
+	m_sound = std::make_unique<Sound>(m_scene != nullptr);
 	start();
 	if (!m_options.board.empty())
 	{
@@ -101,6 +104,8 @@ Game::Game(Sim& sim, Scene* scene, Options options)
 		else m_board.reset();
 	}
 }
+
+Game::~Game() = default;
 
 // ---- the table of all players -----------------------------------------------------------------------------------------
 
@@ -279,6 +284,7 @@ void Game::end()
 	const Run& run = *m_run;
 	const Rules& r = run.rules;
 	m_finished = run.t();
+	if (r.madeIt && !m_demo && m_sound) m_sound->click("done");
 	if (m_demo || m_watching) return;
 	auto row = std::make_shared<Row>();
 	row->name = m_top.hasName ? m_top.name : "AAA";
@@ -322,7 +328,12 @@ bool Game::key(int code, bool down)
 		else if (code >= '0' && code <= '9') k = std::string(1, char(code));
 		else return false;
 		m_down.clear();
-		if (m_run->t() > m_finished + calm()) m_entry->key(k, down);  // (not what you still held from skiing)
+		if (m_run->t() > m_finished + calm())
+		{
+			m_entry->key(k, down);  // (not what you still held from skiing)
+			if (down && m_sound && (k == "left" || k == "right" || k == "enter"))
+				m_sound->click(k == "enter" ? "done" : "lock");
+		}
 		return true;
 	}
 	if (!name) name = letterKey(lower);
@@ -336,7 +347,12 @@ bool Game::mouse(double x, double y, int state)
 {
 	if (m_entry)
 	{
-		if (m_run->t() > m_finished + calm()) m_entry->touch(x - m_page.wide / 2, y - m_panelTop, m_clock, state);
+		if (m_run->t() > m_finished + calm())
+		{
+			const bool wasDone = m_entry->done;
+			m_entry->touch(x - m_page.wide / 2, y - m_panelTop, m_clock, state);
+			if (!wasDone && m_entry->done && m_sound) m_sound->click("done");
+		}
 		return true;
 	}
 	if (state <= 0) return false;
@@ -371,7 +387,7 @@ void Game::commands()
 	}
 	if (m_watching)  // a run you look at: anything ends it
 	{
-		if (std::any_of(m_pressed.begin(), m_pressed.end(), [](const std::string& k) { return k != "camera"; }) || (m_finished >= 0 && t > m_finished + 4))
+		if (std::any_of(m_pressed.begin(), m_pressed.end(), [](const std::string& k) { return k != "tune" && k != "camera"; }) || (m_finished >= 0 && t > m_finished + 4))
 		{
 			m_pressed.clear();
 			m_demo = true;
@@ -420,6 +436,10 @@ void Game::commands()
 		{
 			if (m_row && m_finished >= 0) m_entry = std::make_unique<Initials>(m_row->name);
 		}
+		else if (k == "tune")
+		{
+			if (m_sound) m_sound->setOn(!m_sound->on());
+		}
 		else if (k == "week" || k == "ever" || k == "mine")
 		{
 			if (m_demo) m_passing = k, m_held = m_clock + 15;  // (in the demo: that table stays for a while)
@@ -452,7 +472,7 @@ void Game::frame(double passed, int width, int height, bool traced)
 	m_clock += passed;
 	if (m_board) m_board->poll();
 	commands();
-	if (m_entry) m_entry->step(std::max(passed, 0.001));
+	if (m_entry && m_entry->step(std::max(passed, 0.001)) && m_sound) m_sound->click("click");
 	m_ahead += passed;
 	while (m_ahead >= 0.02) step(), m_ahead -= 0.02;
 	if (!m_scene) return;
@@ -483,6 +503,8 @@ void Game::frame(double passed, int width, int height, bool traced)
 	p.cheer = m_finished >= 0 && m_run->rules.madeIt ? m_run->t() - m_finished : -1;
 	p.width = width, p.height = height, p.traced = traced;
 	m_scene->draw(p);
+	if (m_sound)
+		m_sound->tell(m_x / m_run->hill.length, m_sim.phase() != 0, m_run->rules.left * 0.02, m_finished >= 0, true);
 }
 
 const Page& Game::paint(double aspect, double seconds)
@@ -556,7 +578,8 @@ const Page& Game::paint(double aspect, double seconds)
 	{
 		const double y = std::min(low - 60, std::max(top + 540, page.high * 0.80));
 		if (std::fmod(seconds, 1.2) < 0.8) hud::said(page, "PRESS SPACE OR AN ARROW TO SKI", x, y - 34, 3, kWhite);
-		const Buttons more = hud::buttons(page, y + 14, {{"M: ONE FALL AND YOU'RE OUT", "mode"}}, false);
+		const std::string tuneLabel = std::string("T: MUSIC ") + ((m_sound && m_sound->on()) ? "ON" : "OFF");
+		const Buttons more = hud::buttons(page, y + 14, {{"M: ONE FALL AND YOU'RE OUT", "mode"}, {tuneLabel, "tune"}}, false);
 		m_buttons.insert(m_buttons.end(), more.begin(), more.end());
 	}
 	else if (m_watching)

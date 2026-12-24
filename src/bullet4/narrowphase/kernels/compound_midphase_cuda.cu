@@ -739,7 +739,12 @@ void compoundMidphaseKernel(int numPairsLaunch, const b4_cuInt4* pairs, const Bo
 	//	(the pairs by the launching thread for a few thousand, the kernel on all the threads for more;
 	//	set_cpu_options(midphase=...) chooses either: see mmpCpuSerial)
 	const int count = gNumPairs ? std::min(*gNumPairs, numPairsLaunch) : std::min(numPairs, numPairsLaunch);
-	if (spec.maxSpeculativePairs <= 0 && mmpCpuSerial(mmp_cpu::kCpuMidphase, count, 4096))
+#ifdef __EMSCRIPTEN__
+	const bool useSerialMidphase = true;
+#else
+	const bool useSerialMidphase = spec.maxSpeculativePairs <= 0 && mmpCpuSerial(mmp_cpu::kCpuMidphase, count, 4096);
+#endif
+	if (useSerialMidphase)
 	{
 		B4_CU_SPECULATIVE_FROM_DEVICE(spec);
 		for (int i = 0; i < count; ++i)

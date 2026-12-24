@@ -1,11 +1,18 @@
 <!DOCTYPE html>
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-<html lang="en">
+<html lang="en" data-ver="">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Bullet 4 Example Browser</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>Bullet 4 Example Browser (WebAssembly)</title>
+  <meta name="description" content="Bullet 4 + Metamorphysics interactive physics and robotics RL policy browser running natively in WebAssembly + WebGL2 + Dear ImGui.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Metamorphysics">
+  <meta property="og:title" content="Bullet 4 Example Browser">
+  <meta property="og:description" content="Interactive Bullet 4 physics, deformables, connected gears, and pre-trained robotics RL policies (Wuji Hand 2, NVIDIA Dex, DeepMimic, CartPole) in WebAssembly.">
+  <meta property="og:url" content="https://metamorphysics.ai/browser/">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='18' fill='%231b2638'/><text x='50' y='68' text-anchor='middle' font-family='system-ui,sans-serif' font-weight='700' font-size='54' fill='%2372b4ff'>B4</text></svg>">
   <style>
     html, body {
       margin: 0;
@@ -13,41 +20,73 @@
       width: 100%;
       height: 100%;
       overflow: hidden;
+      overscroll-behavior: none;
       background: #14171f;
-      font-family: system-ui, -apple-system, sans-serif;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
     }
     #canvas {
       display: block;
       width: 100vw;
       height: 100vh;
       touch-action: none;
+      outline: none;
     }
     #loading {
       position: fixed;
       inset: 0;
       display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
-      color: #c8d3e6;
+      gap: 10px;
+      color: #d6e0f0;
       background: #14171f;
-      font-size: 15px;
+      font-size: 16px;
+      text-align: center;
+      padding: 24px;
       pointer-events: none;
+    }
+    #loading small {
+      color: #8898b0;
+      font-size: 13px;
     }
   </style>
 </head>
 <body>
-  <div id="loading">Loading Bullet 4 Example Browser (WebAssembly + Dear ImGui)...</div>
+  <div id="loading">
+    <div id="load-title">Loading Bullet 4 Example Browser (WebAssembly + WebGL2 + Dear ImGui)...</div>
+    <small id="load-status">Initializing runtime...</small>
+  </div>
   <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
   <script>
-    var Module = {
-      canvas: document.getElementById('canvas'),
-      onRuntimeInitialized: function() {
-        var el = document.getElementById('loading');
-        if (el) el.style.display = 'none';
-      },
-      print: function(t) { console.log(t); },
-      printErr: function(t) { console.error(t); }
-    };
+    (function() {
+      var q = new URLSearchParams(window.location.search);
+      var args = [];
+      if (q.get('sample')) { args.push('--sample', q.get('sample')); }
+      if (q.get('fontScale')) { args.push('--font-scale', q.get('fontScale')); }
+      if (q.has('no-ui')) { args.push('--no-ui'); }
+      if (q.has('offline')) { args.push('--offline'); }
+      var statusEl = document.getElementById('load-status');
+      var loadEl = document.getElementById('loading');
+      var ver = document.documentElement.getAttribute('data-ver') || '';
+      window.Module = {
+        canvas: document.getElementById('canvas'),
+        arguments: args,
+        locateFile: function(f) { return ver ? (f + '?v=' + ver) : f; },
+        setStatus: function(text) {
+          if (statusEl && text) statusEl.textContent = text;
+        },
+        onRuntimeInitialized: function() {
+          if (loadEl) loadEl.style.display = 'none';
+        },
+        onAbort: function(what) {
+          if (loadEl) loadEl.style.display = 'flex';
+          if (statusEl) statusEl.textContent = 'WebAssembly aborted: ' + what + ' (requires WebGL2 + Wasm exceptions).';
+        },
+        print: function(t) { console.log(t); },
+        printErr: function(t) { console.error(t); }
+      };
+    })();
   </script>
   {{{ SCRIPT }}}
 </body>

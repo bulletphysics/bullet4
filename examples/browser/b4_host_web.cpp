@@ -265,6 +265,7 @@ void main() { oColor = vec4(vCol, 1.0); }
 struct WebShape
 {
 	GLuint vao = 0, vbo = 0, ibo = 0, instVbo = 0;
+	int numVerts = 0;
 	int numIndices = 0;
 	int textureIndex = -1;
 	bool doubleSided = false;
@@ -300,6 +301,7 @@ public:
 	float camDist = 18.f;
 	float camYaw = 35.f;
 	float camPitch = -22.f;
+	float camFovDeg = 45.f;
 	int upAxis = 1;
 	float nearPlane = 0.05f;
 	float farPlane = 400.f;
@@ -333,6 +335,7 @@ public:
 		glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
 		glEnableVertexAttribArray(1);
 		glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(3 * sizeof(float)));
+		glActiveTexture(GL_TEXTURE0);
 		glBindVertexArray(0);
 	}
 
@@ -391,6 +394,7 @@ public:
 							 bool doubleSided) override
 	{
 		WebShape s;
+		s.numVerts = numVerts;
 		s.numIndices = numIndices;
 		s.textureIndex = textureIndex;
 		s.doubleSided = doubleSided;
@@ -423,6 +427,15 @@ public:
 		glBindVertexArray(0);
 		shapes.push_back(std::move(s));
 		return int(shapes.size()) - 1;
+	}
+
+	void updateMesh(int shapeId, const float* verts9) override
+	{
+		if (shapeId < 0 || shapeId >= int(shapes.size()) || !verts9) return;
+		const auto& s = shapes[shapeId];
+		if (!s.vbo || s.numVerts <= 0) return;
+		glBindBuffer(GL_ARRAY_BUFFER, s.vbo);
+		glBufferSubData(GL_ARRAY_BUFFER, 0, GLsizeiptr(size_t(s.numVerts) * 9 * sizeof(float)), verts9);
 	}
 
 	int registerMesh(const float* verts9, int numVerts, const int* indices, int numIndices) override
@@ -563,6 +576,8 @@ public:
 		farPlane = farP;
 	}
 
+	void setCameraFov(float fovDeg) override { camFovDeg = std::clamp(fovDeg, 10.f, 120.f); }
+
 	void setCameraTarget(Vec3 target) override { camTarget = target; }
 
 	void shiftCameraTarget(Vec3 delta) override
@@ -571,6 +586,8 @@ public:
 		camTarget.y += delta.y;
 		camTarget.z += delta.z;
 	}
+
+	void orbitCameraYaw(float deltaDeg) override { camYaw += deltaDeg; }
 
 	void setBackgroundColor(float r, float g, float b) override { bgColor[0] = r; bgColor[1] = g; bgColor[2] = b; }
 	void setLightPosition(Vec3 pos) override { lightPos = pos; }
@@ -595,7 +612,7 @@ public:
 		commitTransforms();
 		const Vec3 eye = eyePosition();
 		const Mat4 view = makeLookAt(eye, camTarget, upVec());
-		const Mat4 proj = makePerspective(45.f * kPi / 180.f, float(fbW) / float(std::max(fbH, 1)), nearPlane, farPlane);
+		const Mat4 proj = makePerspective(camFovDeg * kPi / 180.f, float(fbW) / float(std::max(fbH, 1)), nearPlane, farPlane);
 		const Mat4 vp = mul(proj, view);
 
 		const Vec3 lDir = vnorm(lightPos);
@@ -693,6 +710,7 @@ public:
 			glDrawArrays(GL_LINES, 0, GLsizei(lineVerts.size() / 6));
 			lineVerts.clear();
 		}
+		glActiveTexture(GL_TEXTURE0);
 		glBindVertexArray(0);
 	}
 };
@@ -808,7 +826,7 @@ private:
 		const Vec3 s = vnorm(vcross(f, m_scene.upVec()));
 		const Vec3 u = vcross(s, f);
 		const float aspect = float(m_cssW) / float(std::max(m_cssH, 1));
-		const float tanHalf = std::tan(45.f * 0.5f * kPi / 180.f);
+		const float tanHalf = std::tan(m_scene.camFovDeg * 0.5f * kPi / 180.f);
 		const float ndcX = (2.f * mx / float(std::max(m_cssW, 1)) - 1.f) * aspect * tanHalf;
 		const float ndcY = (1.f - 2.f * my / float(std::max(m_cssH, 1))) * tanHalf;
 		dir = vnorm(vadd(vadd(f, vmul(s, ndcX)), vmul(u, ndcY)));
@@ -906,13 +924,16 @@ private:
 	{
 		auto* self = static_cast<WebHost*>(ud);
 		ImGui::SetCurrentContext(self->m_imguiCtx);
+		// Normalize DOM deltaMode (0=pixel, 1=line, 2=page) to approximate CSS pixels.
+		const float unit = (e->deltaMode == 1) ? 24.f : (e->deltaMode == 2 ? 240.f : 1.f);
+		const float dyPx = std::clamp(float(e->deltaY) * unit, -200.f, 200.f);
 		if (ImGui::GetIO().WantCaptureMouse)
 		{
-			ImGui::GetIO().AddMouseWheelEvent(0.f, e->deltaY < 0 ? 1.f : -1.f);
+			ImGui::GetIO().AddMouseWheelEvent(0.f, -dyPx / 48.f);
 			return EM_TRUE;
 		}
-		const float factor = e->deltaY < 0 ? (1.f / 1.12f) : 1.12f;
-		self->m_scene.camDist = std::max(0.02f, self->m_scene.camDist * factor);
+		const float factor = std::exp(dyPx * 0.0018f);
+		self->m_scene.camDist = std::clamp(self->m_scene.camDist * factor, 0.02f, 500.f);
 		return EM_TRUE;
 	}
 

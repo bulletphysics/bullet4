@@ -1244,7 +1244,11 @@ void sortKept(int capacity, const int* outCount, const int* found, b4_cuContact4
 {
 	capacity = std::min(capacity, kKeptSortRoom);
 	if (capacity > 1)
+#ifdef __EMSCRIPTEN__
+		B4_LAUNCH_COOP(datSortKept, 1, 1, 0, stream)(capacity, outCount, found, out, scratch);
+#else
 		B4_LAUNCH_COOP(datSortKept, 1, kSortThreads, 0, stream)(capacity, outCount, found, out, scratch);
+#endif
 }
 }  // namespace dat
 }  // namespace b4_cuda
