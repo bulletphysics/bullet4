@@ -460,6 +460,8 @@ void GpuSatCollisionCUDA::computeConvexConvexContactsGPUSAT(b4_CudaArray<b4_Int4
 
 	int numCompoundPairs = 0;
 	int numConcavePairs = 0;
+	bool compoundHullsDone = false;
+	bool runCompoundPrimitives = true;
 
 	{
 		m_dmins.resize(nPairs);
@@ -523,6 +525,32 @@ void GpuSatCollisionCUDA::computeConvexConvexContactsGPUSAT(b4_CudaArray<b4_Int4
 		numCompoundPairs = compoundPairCapacity;
 		if (gpuChildShapes.size())
 		{
+#ifdef B4_CPU
+			static const bool cpuCompoundHull =
+				!getenv("B4_COMPOUND_HULL_CPU") || atoi(getenv("B4_COMPOUND_HULL_CPU")) != 0;
+			if (cpuCompoundHull && !compoundGjkSeparated)
+			{
+				B4_PROFILE("compoundHullContactsCpu");
+				const int exactCompound = std::min(m_numCompoundPairsOut.at(0), compoundPairCapacity);
+				m_hullHullCpu.satCacheOn = satCacheEnabled();
+				const int compoundOthers = b4_cuda::compoundHullContactsCpu(
+					m_hullHullCpu,
+					B4_NP_CCAST(b4_cuInt4, m_gpuCompoundPairs.getDeviceBuffer()), exactCompound,
+					B4_NP_CCAST(b4_cuRigidBodyData_t, bodyBuf->getDeviceBuffer()),
+					B4_NP_CCAST(b4_cuCollidable_t, gpuCollidables.getDeviceBuffer()),
+					B4_NP_CCAST(b4_cuConvexPolyhedronData_t, convexData.getDeviceBuffer()), (int)convexData.size(),
+					verticesIn, uniqueEdgesIn,
+					B4_NP_CCAST(b4_cuGpuFace_t, gpuFaces.getDeviceBuffer()), indicesIn,
+					B4_NP_CCAST(b4_cuGpuChildShape_t, gpuChildShapes.getDeviceBuffer()),
+					speculative,
+					B4_NP_CAST(b4_cuFloat4, m_gpuCompoundSepNormals.getDeviceBuffer()),
+					m_gpuHasCompoundSepNormals.getDeviceBuffer(),
+					B4_NP_CAST(b4_cuContact4Data, contactOut->getDeviceBuffer()), totalContactsOut, contactRoom);
+				compoundHullsDone = true;
+				runCompoundPrimitives = (compoundOthers > 0);
+			}
+#endif
+			if (runCompoundPrimitives)
 			{
 				B4_PROFILE("processCompoundPairsPrimitivesKernel");
 				b4_cuda::processCompoundPairsPrimitivesKernel(
@@ -539,7 +567,7 @@ void GpuSatCollisionCUDA::computeConvexConvexContactsGPUSAT(b4_CudaArray<b4_Int4
 					numCompoundPairs, contactRoom, m_stream, m_numCompoundPairsOut.getDeviceBuffer(), speculative);
 			}
 
-			if (compoundGjkSeparated)
+			if (!compoundHullsDone && compoundGjkSeparated)
 			{
 				B4_PROFILE("gjkSeparatedCompoundKernel");
 				b4_cuda::gjkSeparatedCompoundKernel(
@@ -556,6 +584,7 @@ void GpuSatCollisionCUDA::computeConvexConvexContactsGPUSAT(b4_CudaArray<b4_Int4
 					numCompoundPairs, contactRoom, m_numCompoundPairsOut.getDeviceBuffer(), speculative, m_stream);
 			}
 
+			if (!compoundHullsDone)
 			{
 				B4_PROFILE("processCompoundPairsKernel");
 				b4_cuda::processCompoundPairsKernel(
@@ -903,7 +932,7 @@ void GpuSatCollisionCUDA::computeConvexConvexContactsGPUSAT(b4_CudaArray<b4_Int4
 				}
 			}
 
-			if (gpuChildShapes.size())
+			if (gpuChildShapes.size() && !compoundHullsDone)
 			{
 				B4_PROFILE("clipCompoundsHullHullKernel");
 				//	(the clipped faces of each of the launch's threads, after the convex

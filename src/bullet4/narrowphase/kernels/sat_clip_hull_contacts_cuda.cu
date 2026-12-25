@@ -3820,6 +3820,807 @@ int concaveHullContactsCpu(HullHullCpuScratch& scratch, b4_cuInt4* concavePairs,
 	*nContactsOut += total;
 	return otherPairs.load(std::memory_order_relaxed);
 }
+
+namespace
+{
+//	--- compoundHullContactsCpu: fused CPU SAT + clipping + 4-point reduction for compound child hull pairs ---
+
+inline bool compoundSatCacheKey(int bodyA, int childA, int bodyB, int childB, bool* swapped,
+								unsigned long long* outKey)
+{
+	const unsigned ua = (unsigned)bodyA, ub = (unsigned)bodyB;
+	const unsigned ca = (unsigned)(childA + 1), cb = (unsigned)(childB + 1);
+	if ((ua | ub | ca | cb) >= 65536u)
+		return false;
+	const unsigned pa = (ua << 16) | ca;
+	const unsigned pb = (ub << 16) | cb;
+	*swapped = pa > pb;
+	const unsigned lo = *swapped ? pb : pa;
+	const unsigned hi = *swapped ? pa : pb;
+	const unsigned long long k = ((unsigned long long)lo << 32) | hi;
+	if (k == B4_SAT_CACHE_EMPTY)
+		return false;
+	*outKey = k;
+	return true;
+}
+
+//	Project a hull in world space using its precomputed local-space 8-wide SoA vertices (zero per-pair vertex
+//	transforms when checking a cached separating axis!).
+inline void projectLocalAsWorld(const HullInWorld& h, const float* localSoa, int localBlocks,
+								const b4_cuFloat4* vertices, const b4_cuFloat4& axisWS, float& mn, float& mx)
+{
+	const b4_cuFloat4 localAxis = invRotate(h.rotation, axisWS);
+	projectLocalHull8(localSoa, localBlocks, vertices + h.hull->m_vertexOffset, h.hull->m_numVertices, localAxis, mn,
+					  mx);
+	const float off = dot3F4(h.pos, axisWS);
+	mn += off;
+	mx += off;
+}
+
+//	Fast cached-axis test using precomputed local-space SoA vertices (skips toWorld completely on separated pairs).
+inline int cachedAxisLocal(const b4_cuSatCacheEntry& e, bool axisInB, const HullInWorld& a, const HullInWorld& b,
+						   const b4_cuQuat& ornA, const b4_cuQuat& ornB, const float* soaA, int blocksA,
+						   const float* soaB, int blocksB, const b4_cuFloat4* vertices, const b4_cuFloat4* uniqueEdges,
+						   const b4_cuGpuFace_t* faces, float margin, b4_cuFloat4& axis, float& separation)
+{
+	if (e.type == B4_SAT_AXIS_EDGES)
+	{
+		if (!b4_cuGaussMapEdgePair(a.hull, b.hull, a.pos, ornA, b.pos, ornB, uniqueEdges, e.indexA, e.indexB, &axis,
+								   &separation))
+			return -1;
+		return separation > margin ? 0 : 1;
+	}
+	if (e.type == B4_SAT_AXIS_FACE_A && e.indexA < a.hull->m_numFaces)
+		axis = rotate(a.rotation, faces[a.hull->m_faceOffset + e.indexA].m_plane);
+	else if (e.type == B4_SAT_AXIS_FACE_B && e.indexB < b.hull->m_numFaces)
+		axis = rotate(b.rotation, faces[b.hull->m_faceOffset + e.indexB].m_plane);
+	else if (e.type == B4_SAT_AXIS_NORMAL)
+		axis = rotate(axisInB ? b.rotation : a.rotation, b4_cuMakeFloat4(e.normal[0], e.normal[1], e.normal[2], 0.f));
+	else
+		return -1;
+	float min0, max0, min1, max1;
+	projectLocalAsWorld(a, soaA, blocksA, vertices, axis, min0, max0);
+	projectLocalAsWorld(b, soaB, blocksB, vertices, axis, min1, max1);
+	const float d0 = max0 - min1, d1 = max1 - min0;
+	separation = -(d0 < d1 ? d0 : d1);
+	return B4_CU_PROJECTIONS_APART(min0, max0, min1, max1, margin) ? 0 : 1;
+}
+
+//	Box3D face query using pre-transformed 8-wide world-space SoA vertices and 3x3 rotation matrices.
+inline float faceQueryWorld(const HullInWorld& ref, const HullInWorld& other, const b4_cuGpuFace_t* faces,
+							int* bestFace)
+{
+	using b4_cpu::Float8;
+	using b4_cpu::loadu8;
+	using b4_cpu::splat8;
+	using b4_cpu::vmin8;
+	float best = -FLT_MAX;
+	*bestFace = -1;
+	for (int f = 0; f < ref.hull->m_numFaces; f++)
+	{
+		const b4_cuGpuFace_t& face = faces[ref.hull->m_faceOffset + f];
+		if (face.m_numIndices < 3)
+			continue;
+		const b4_cuFloat4 nW = rotate(ref.rotation, face.m_plane);
+		const Float8 ax = splat8(nW.x), ay = splat8(nW.y), az = splat8(nW.z);
+		const float* v = other.soa;
+		Float8 mn = loadu8(v) * ax + loadu8(v + 8) * ay + loadu8(v + 16) * az;
+		for (int k = 1; k < other.blocks; k++)
+		{
+			const float* bk = v + (size_t)k * 24;
+			mn = vmin8(loadu8(bk) * ax + loadu8(bk + 8) * ay + loadu8(bk + 16) * az, mn);
+		}
+		float minO, dummy1, dummy2, dummy3;
+		b4_cpu::hminmaxPair8(mn, mn, mn, mn, minO, dummy1, dummy2, dummy3);
+		const float separation = minO - dot3F4(nW, ref.pos) + face.m_plane.w;
+		if (separation > best)
+		{
+			best = separation;
+			*bestFace = f;
+		}
+	}
+	return best;
+}
+
+inline int incidentFaceWorld(const HullInWorld& h, const b4_cuFloat4& refNormal, const b4_cuGpuFace_t* faces)
+{
+	int best = -1;
+	float dmin = FLT_MAX;
+	for (int f = 0; f < h.hull->m_numFaces; f++)
+	{
+		const b4_cuGpuFace_t& face = faces[h.hull->m_faceOffset + f];
+		if (face.m_numIndices < 3)
+			continue;
+		const float d = dot3F4(rotate(h.rotation, face.m_plane), refNormal);
+		if (d < dmin)
+		{
+			dmin = d;
+			best = f;
+		}
+	}
+	return best;
+}
+
+//	Exact equivalent of b4_cuChooseClipFeature using HullInWorld's pre-transformed 8-wide SoA vertices.
+inline b4_cuClipFeature chooseClipFeatureWorld(b4_cuFloat4 sep, const HullInWorld& a, Quaternion ornA,
+											   const HullInWorld& b, Quaternion ornB, const b4_cuFloat4* vertices,
+											   const b4_cuGpuFace_t* faces, const int* indices)
+{
+	b4_cuClipFeature out;
+	out.hasEdgePoint = false;
+	sep.w = 0.f;
+	int faceQA = -1, faceQB = -1;
+	const float sepA = faceQueryWorld(a, b, faces, &faceQA);
+	const float sepB = faceQueryWorld(b, a, faces, &faceQB);
+	float minA, maxA, minB, maxB;
+	project2(a, b, sep, minA, maxA, minB, maxB);
+	const float axisSeparation = minA - maxB;
+	const float faceSeparation = fmaxf(sepA, sepB);
+	out.faceSeparation = faceSeparation;
+	out.edgeSeparation = axisSeparation;
+	out.slop = fminf(0.005f, 0.1f * fminf(maxA - minA, maxB - minB));
+	if (faceQB >= 0 && (faceQA < 0 || sepB > sepA))
+	{
+		out.kind = B4_CLIP_FEATURE_FACE_B;
+		out.faceB = faceQB;
+		out.normal = rotate(b.rotation, faces[b.hull->m_faceOffset + faceQB].m_plane);
+		out.faceA = incidentFaceWorld(a, out.normal, faces);
+	}
+	else
+	{
+		out.kind = B4_CLIP_FEATURE_FACE_A;
+		out.faceA = faceQA;
+		out.normal = -rotate(a.rotation, faces[a.hull->m_faceOffset + (faceQA >= 0 ? faceQA : 0)].m_plane);
+		out.faceB = incidentFaceWorld(b, -out.normal, faces);
+	}
+	out.normal.w = 0.f;
+	if (axisSeparation > faceSeparation + 1e-6f)
+	{
+		const b4_cuFloat4 sepInA = invRotate(a.rotation, sep);
+		const b4_cuFloat4 sepInB = invRotate(b.rotation, sep);
+		b4_cuFloat4 a0, a1, b0, b1;
+		if (b4_cuSupportEdge(a.hull, -sepInA, vertices, faces, indices, &a0, &a1) &&
+			b4_cuSupportEdge(b.hull, sepInB, vertices, faces, indices, &b0, &b1))
+		{
+			a0 = transformPoint(a.rotation, a.pos, a0);
+			a1 = transformPoint(a.rotation, a.pos, a1);
+			b0 = transformPoint(b.rotation, b.pos, b0);
+			b1 = transformPoint(b.rotation, b.pos, b1);
+			const b4_cuFloat4 ea = a1 - a0, eb = b1 - b0, r = a0 - b0;
+			const float aa = dot3F4(ea, ea), bb = dot3F4(eb, eb), ab = dot3F4(ea, eb);
+			const float c = dot3F4(ea, r), f = dot3F4(eb, r);
+			const float denom = aa * bb - ab * ab;
+			if (denom > 1e-12f * aa * bb)
+			{
+				const float s = (ab * f - c * bb) / denom, t = (aa * f - ab * c) / denom;
+				if (s >= 0.f && s <= 1.f && t >= 0.f && t <= 1.f)
+				{
+					const b4_cuFloat4 onA = a0 + ea * s, onB = b0 + eb * t;
+					out.edgePoint = onB;
+					out.edgePoint.w = dot3F4(onA - onB, sep);
+					out.hasEdgePoint = true;
+				}
+			}
+		}
+		if (!out.hasEdgePoint &&
+			((axisSeparation > 0.f && faceSeparation <= 0.f) || (axisSeparation > faceSeparation + out.slop)))
+		{
+			int bestV = 0;
+			float bestD = -FLT_MAX;
+			for (int v = 0; v < b.hull->m_numVertices; v++)
+			{
+				const float d = dot3F4(sepInB, vertices[b.hull->m_vertexOffset + v]);
+				if (d > bestD)
+				{
+					bestD = d;
+					bestV = v;
+				}
+			}
+			const b4_cuFloat4 onB = transformPoint(b.rotation, b.pos, vertices[b.hull->m_vertexOffset + bestV]);
+			out.edgePoint = b4_cuMakeFloat4(onB.x, onB.y, onB.z, axisSeparation);
+			out.hasEdgePoint = true;
+		}
+	}
+	(void)ornA;
+	(void)ornB;
+	return out;
+}
+
+struct CompoundHullTask
+{
+	HullHullCpuScratch* scratch;
+	const b4_cuInt4* compoundPairs;
+	int numCompoundPairs;
+	const b4_cuRigidBodyData_t* rigidBodies;
+	const b4_cuCollidable_t* collidables;
+	const b4_cuConvexPolyhedronData_t* convexShapes;
+	const b4_cuFloat4* vertices;
+	const b4_cuFloat4* uniqueEdges;
+	const b4_cuGpuFace_t* faces;
+	const int* indices;
+	const b4_cuGpuChildShape_t* gpuChildShapes;
+	float speculativeDistance;
+	const float* convexBodies;
+	const uint64_t* faceSkip;
+	b4_cuSatCache satCache;
+	b4_cuFloat4* gpuCompoundSepNormalsOut;
+	int* gpuHasCompoundSepNormalsOut;
+	b4_cuContact4Data* contactsOut;
+	int firstContact;
+	int contactCapacity;
+	std::atomic<int>* otherPairs;
+};
+
+void compoundHullChunk(void* context, size_t chunk)
+{
+	const CompoundHullTask& t = *static_cast<const CompoundHullTask*>(context);
+	thread_local HullPairScratch scratch;
+	const int first = (int)chunk * kHullPairChunk;
+	const int last = std::min(t.numCompoundPairs, first + kHullPairChunk);
+	const bool cacheOn = t.satCache.capacity > 0;
+	const b4_cuSatCacheTables tables = cacheOn ? b4_cuSatCacheResolve(t.satCache) : b4_cuSatCacheTables{};
+	const bool clipBox3d = b4_cuClipBox3dEnabled();
+	const float* localSoaData = t.scratch->localSoaData.data();
+	const int* localSoaOffset = t.scratch->localSoaOffset.data();
+	const int* localSoaBlocks = t.scratch->localSoaBlocks.data();
+	int count = 0, others = 0;
+
+	for (int i = first; i < last; ++i)
+	{
+		b4_cuContact4Data& c = t.scratch->pairContacts[(size_t)i];
+		GET_NPOINTS(c) = 0.f;
+		t.gpuHasCompoundSepNormalsOut[i] = 0;
+
+		const b4_cuInt4 pair = t.compoundPairs[i];
+		const int bodyA = pair.x, bodyB = pair.y;
+		const int childA = pair.z, childB = pair.w;
+		const b4_cuRigidBodyData_t& rbA = t.rigidBodies[bodyA];
+		const b4_cuRigidBodyData_t& rbB = t.rigidBodies[bodyB];
+
+		const int colIdxA = childA >= 0 ? t.gpuChildShapes[childA].m_shapeIndex : rbA.m_collidableIdx;
+		const int colIdxB = childB >= 0 ? t.gpuChildShapes[childB].m_shapeIndex : rbB.m_collidableIdx;
+		const b4_cuCollidable_t& colA = t.collidables[colIdxA];
+		const b4_cuCollidable_t& colB = t.collidables[colIdxB];
+		if (colA.m_shapeType != B4_CU_SHAPE_CONVEX_HULL || colB.m_shapeType != B4_CU_SHAPE_CONVEX_HULL)
+		{
+			++others;
+			continue;
+		}
+
+		b4_cuFloat4 posA = rbA.m_pos, ornA = rbA.m_quat;
+		if (childA >= 0)
+		{
+			const b4_cuFloat4 childPosA = t.gpuChildShapes[childA].m_childPosition;
+			const b4_cuFloat4 childOrnA = t.gpuChildShapes[childA].m_childOrientation;
+			posA = qtRotate(ornA, childPosA) + posA;
+			ornA = qtMul(ornA, childOrnA);
+		}
+		b4_cuFloat4 posB = rbB.m_pos, ornB = rbB.m_quat;
+		if (childB >= 0)
+		{
+			const b4_cuFloat4 childPosB = t.gpuChildShapes[childB].m_childPosition;
+			const b4_cuFloat4 childOrnB = t.gpuChildShapes[childB].m_childOrientation;
+			posB = qtRotate(ornB, childPosB) + posB;
+			ornB = qtMul(ornB, childOrnB);
+		}
+		posA.w = 0.f;
+		posB.w = 0.f;
+
+		b4_cuSpeculative spec = {t.speculativeDistance, 0.f, 0, nullptr, t.convexBodies};
+		B4_CU_SPECULATIVE_FOR_PAIR(spec, bodyA, bodyB);
+		const float margin = spec.convex;
+
+		const int shapeA = colA.m_shapeIndex, shapeB = colB.m_shapeIndex;
+		const b4_cuConvexPolyhedronData_t* hullA = &t.convexShapes[shapeA];
+		const b4_cuConvexPolyhedronData_t* hullB = &t.convexShapes[shapeB];
+		HullInWorld a{hullA, rotationOf(ornA), posA, nullptr, 0};
+		HullInWorld b{hullB, rotationOf(ornB), posB, nullptr, 0};
+		const b4_cuFloat4 deltaC2 =
+			transformPoint(a.rotation, a.pos, hullA->m_localCenter) -
+			transformPoint(b.rotation, b.pos, hullB->m_localCenter);
+
+		bool swapped = false;
+		unsigned long long key = 0ull;
+		const bool canCache = cacheOn && compoundSatCacheKey(bodyA, childA, bodyB, childB, &swapped, &key);
+		const b4_cuSatCacheEntry* cached =
+			canCache ? b4_cuSatCacheFind(tables.prevKeys, tables.prevEntries, tables.prevCapacity, key) : nullptr;
+
+		b4_cuFloat4 sep = b4_cuMakeFloat4(1.f, 0.f, 0.f, 0.f);
+		float dmin = FLT_MAX;
+		b4_cuSatCacheEntry entry;
+		entry.type = B4_SAT_AXIS_NONE;
+		bool haveEntry = false, taken = false, overlapping = true, decided = false;
+
+		if (cached)
+		{
+			bool axisInB = false;
+			b4_cuSatCacheEntry e;
+			b4_cuFloat4 axis;
+			float separation = 0.f;
+			const int blocksA = localSoaBlocks[shapeA], blocksB = localSoaBlocks[shapeB];
+			const float* soaA = blocksA > 0 ? localSoaData + localSoaOffset[shapeA] : nullptr;
+			const float* soaB = blocksB > 0 ? localSoaData + localSoaOffset[shapeB] : nullptr;
+			const int verdict =
+				b4_cuSatCacheForPair(*cached, swapped, shapeA, shapeB, &e, &axisInB)
+					? cachedAxisLocal(e, axisInB, a, b, ornA, ornB, soaA, blocksA, soaB, blocksB, t.vertices,
+									  t.uniqueEdges, t.faces, margin, axis, separation)
+					: -1;
+			if (verdict == 0 || (verdict == 1 && fabsf(separation - e.separation) < t.satCache.slop))
+			{
+				entry = b4_cuSatCacheMake(e.type, e.indexA, e.indexB, separation, axis, ornA, ornB, swapped, true,
+										  shapeA, shapeB);
+				haveEntry = decided = true;
+				overlapping = (verdict == 1);
+				taken = overlapping;
+				if (dot3F4(-deltaC2, axis) > 0.f)
+					axis = -axis;
+				sep = axis;
+				dmin = -separation;
+			}
+		}
+
+		if (decided && !overlapping)
+		{
+			if (haveEntry)
+				b4_cuSatCacheInsert(tables.nextKeys, tables.nextEntries, tables.nextCapacity, key, entry,
+									t.satCache.overflow);
+			continue;
+		}
+
+		toWorld(a, t.vertices, scratch.soaA);
+		toWorld(b, t.vertices, scratch.soaB);
+
+		if (!decided)
+		{
+			int faceA = -1, faceB = -1;
+			overlapping = faceAxes(a, b, t.faces, t.faceSkip[shapeA], deltaC2, margin, sep, dmin, faceA);
+			if (!overlapping && faceA >= 0 && canCache)
+				entry = b4_cuSatCacheMake(B4_SAT_AXIS_FACE_A, faceA, 0, FLT_MAX,
+										  rotate(a.rotation, t.faces[hullA->m_faceOffset + faceA].m_plane), ornA, ornB,
+										  swapped, false, shapeA, shapeB);
+			if (overlapping)
+			{
+				overlapping = faceAxes(b, a, t.faces, t.faceSkip[shapeB], deltaC2, margin, sep, dmin, faceB);
+				if (!overlapping && faceB >= 0 && canCache)
+					entry = b4_cuSatCacheMake(B4_SAT_AXIS_FACE_B, 0, faceB, FLT_MAX,
+											  rotate(b.rotation, t.faces[hullB->m_faceOffset + faceB].m_plane), ornA,
+											  ornB, swapped, false, shapeA, shapeB);
+			}
+			haveEntry = canCache && entry.type != B4_SAT_AXIS_NONE;
+			if (overlapping)
+			{
+				if (canCache)
+				{
+					entry = b4_cuSatCacheMake(faceB >= 0 ? B4_SAT_AXIS_FACE_B : B4_SAT_AXIS_FACE_A, faceA,
+											  faceB >= 0 ? faceB : 0, -dmin, sep, ornA, ornB, swapped, false, shapeA,
+											  shapeB);
+					haveEntry = faceA >= 0;
+				}
+				const float faceDmin = dmin;
+				if (b4_cuGaussMapPreferred(hullA, hullB, t.uniqueEdges))
+				{
+					int edgePair[2] = {-1, -1};
+					float edgeSeparation = FLT_MAX;
+					overlapping = b4_cuGaussMapEdgeAxes(hullA, hullB, a.pos, ornA, b.pos, ornB, t.uniqueEdges, &sep,
+														&dmin, margin, 0, 1, edgePair, &edgeSeparation);
+					if (overlapping && dot3F4(-deltaC2, sep) > 0.f)
+						sep = -sep;
+					if (canCache && edgePair[0] >= 0 && (!overlapping || dmin < faceDmin))
+					{
+						entry = b4_cuSatCacheMake(B4_SAT_AXIS_EDGES, edgePair[0], edgePair[1],
+												  overlapping ? -dmin : edgeSeparation, sep, ornA, ornB, swapped, false,
+												  shapeA, shapeB);
+						haveEntry = true;
+					}
+				}
+				else
+				{
+					scratch.edgesB.resize((size_t)std::max(hullB->m_numUniqueEdges, 1));
+					overlapping = edgeAxes(a, b, t.uniqueEdges, deltaC2, margin, scratch.edgesB.data(), sep, dmin);
+					if (canCache && !overlapping)
+						haveEntry = false;
+					else if (canCache && dmin < faceDmin)
+						entry = b4_cuSatCacheMake(B4_SAT_AXIS_NORMAL, 0, 0, -dmin, sep, ornA, ornB, swapped, false,
+												  shapeA, shapeB);
+				}
+			}
+		}
+
+		if (!overlapping)
+		{
+			if (haveEntry)
+				b4_cuSatCacheInsert(tables.nextKeys, tables.nextEntries, tables.nextCapacity, key, entry,
+									t.satCache.overflow);
+			continue;
+		}
+
+		int numPoints = 0;
+		b4_cuFloat4* points = nullptr;
+		b4_cuFloat4 contactNormal = sep;
+		if (clipBox3d)
+		{
+			const float minDist = -1e30f, maxDist = 0.02f;
+			const b4_cuClipFeature feature =
+				chooseClipFeatureWorld(sep, a, ornA, b, ornB, t.vertices, t.faces, t.indices);
+			//	If a cached axis looked close, verify no face strictly separates the hulls past margin.
+			if (taken && feature.faceSeparation > margin)
+			{
+				if (canCache)
+				{
+					const bool refIsB = feature.kind == B4_CLIP_FEATURE_FACE_B;
+					const b4_cuSatCacheEntry sepEntry = b4_cuSatCacheMake(
+						refIsB ? B4_SAT_AXIS_FACE_B : B4_SAT_AXIS_FACE_A, refIsB ? 0 : feature.faceA,
+						refIsB ? feature.faceB : 0, FLT_MAX, feature.normal, ornA, ornB, swapped, false, shapeA,
+						shapeB);
+					b4_cuSatCacheInsert(tables.nextKeys, tables.nextEntries, tables.nextCapacity, key, sepEntry,
+										t.satCache.overflow);
+				}
+				continue;
+			}
+			contactNormal = feature.normal;
+			const bool refIsB = feature.kind == B4_CLIP_FEATURE_FACE_B;
+			const HullInWorld& ref = refIsB ? b : a;
+			const HullInWorld& inc = refIsB ? a : b;
+			const int refFace = refIsB ? feature.faceB : feature.faceA;
+			const int incFace = refIsB ? feature.faceA : feature.faceB;
+			if (refFace >= 0 && incFace >= 0)
+			{
+				const b4_cuGpuFace_t& fr = t.faces[ref.hull->m_faceOffset + refFace];
+				const b4_cuGpuFace_t& fi = t.faces[inc.hull->m_faceOffset + incFace];
+				const int numRef = fr.m_numIndices;
+				int numIn = fi.m_numIndices;
+				const size_t room = (size_t)(numRef + numIn + 1);
+				scratch.polygonA.resize((size_t)std::max(numRef, 1));
+				scratch.clipped0.resize(room);
+				scratch.clipped1.resize(room);
+				const b4_cuFloat4 refNormal = rotate(ref.rotation, fr.m_plane);
+				for (int k = 0; k < numRef; ++k)
+					scratch.polygonA[(size_t)k] = transformPoint(
+						ref.rotation, ref.pos, t.vertices[ref.hull->m_vertexOffset + t.indices[fr.m_indexOffset + k]]);
+				b4_cuFloat4* in = scratch.clipped0.data();
+				b4_cuFloat4* out = scratch.clipped1.data();
+				for (int k = 0; k < numIn; ++k)
+					in[k] = transformPoint(
+						inc.rotation, inc.pos, t.vertices[inc.hull->m_vertexOffset + t.indices[fi.m_indexOffset + k]]);
+				for (int e0 = 0; e0 < numRef; ++e0)
+				{
+					const b4_cuFloat4 aw = scratch.polygonA[(size_t)e0];
+					const b4_cuFloat4 bw = scratch.polygonA[(size_t)((e0 + 1) % numRef)];
+					const b4_cuFloat4 planeNormal = -cross3(aw - bw, refNormal);
+					numIn = clipFace(in, numIn, planeNormal, -dot3F4(aw, planeNormal), out, (int)room);
+					b4_cuFloat4* tmp = in;
+					in = out;
+					out = tmp;
+				}
+				if (numRef > 0)
+				{
+					const float planeEq = -dot3F4(refNormal, scratch.polygonA[0]);
+					for (int j = 0; j < numIn; ++j)
+					{
+						float depth = dot3F4(refNormal, in[j]) + planeEq;
+						if (depth <= minDist)
+							depth = minDist;
+						if (depth <= maxDist)
+						{
+							b4_cuFloat4 p = in[j];
+							if (refIsB)
+								p = p - refNormal * depth;
+							out[numPoints++] = b4_cuMakeFloat4(p.x, p.y, p.z, depth);
+						}
+					}
+					points = out;
+				}
+			}
+			float clipSeparation = FLT_MAX;
+			for (int k = 0; k < numPoints; ++k)
+				clipSeparation = fminf(clipSeparation, points[k].w);
+			if (b4_cuUseEdgePoint(feature, numPoints, clipSeparation))
+			{
+				scratch.clipped1.resize(std::max<size_t>(scratch.clipped1.size(), 1));
+				scratch.clipped1[0] = feature.edgePoint;
+				points = scratch.clipped1.data();
+				numPoints = 1;
+				contactNormal = sep;
+			}
+		}
+		else
+		{
+			int closestFaceB = -1;
+			float dmax = -FLT_MAX;
+			for (int face = 0; face < hullB->m_numFaces; ++face)
+			{
+				const float d = dot3F4(rotate(b.rotation, t.faces[hullB->m_faceOffset + face].m_plane), sep);
+				if (d > dmax)
+				{
+					dmax = d;
+					closestFaceB = face;
+				}
+			}
+			int closestFaceA = -1;
+			b4_cuFloat4 normalA = b4_cuMakeFloat4(0.f, 0.f, 0.f, 0.f);
+			float dminA = FLT_MAX;
+			for (int face = 0; face < hullA->m_numFaces; ++face)
+			{
+				const b4_cuFloat4 n = rotate(a.rotation, t.faces[hullA->m_faceOffset + face].m_plane);
+				const float d = dot3F4(n, sep);
+				if (d < dminA)
+				{
+					dminA = d;
+					closestFaceA = face;
+					normalA = n;
+				}
+			}
+			if (closestFaceA >= 0 && closestFaceB >= 0)
+			{
+				const b4_cuGpuFace_t& polyB = t.faces[hullB->m_faceOffset + closestFaceB];
+				const b4_cuGpuFace_t& polyA = t.faces[hullA->m_faceOffset + closestFaceA];
+				const int numA = polyA.m_numIndices;
+				int numIn = polyB.m_numIndices;
+				const size_t room = (size_t)(numIn + numA + 1);
+				scratch.polygonA.resize((size_t)std::max(numA, 1));
+				scratch.clipped0.resize(room);
+				scratch.clipped1.resize(room);
+				b4_cuFloat4* in = scratch.clipped0.data();
+				b4_cuFloat4* out = scratch.clipped1.data();
+				for (int k = 0; k < numIn; ++k)
+					in[k] = transformPoint(b.rotation, b.pos,
+										   t.vertices[hullB->m_vertexOffset + t.indices[polyB.m_indexOffset + k]]);
+				for (int k = 0; k < numA; ++k)
+					scratch.polygonA[(size_t)k] = transformPoint(
+						a.rotation, a.pos, t.vertices[hullA->m_vertexOffset + t.indices[polyA.m_indexOffset + k]]);
+				const float minDist = -1e30f, maxDist = 0.02f;
+				if (numA > 0)
+				{
+					for (int e0 = 0; e0 < numA; ++e0)
+					{
+						const b4_cuFloat4 aw = scratch.polygonA[(size_t)e0];
+						const b4_cuFloat4 bw = scratch.polygonA[(size_t)((e0 + 1) % numA)];
+						const b4_cuFloat4 planeNormal = -cross3(aw - bw, normalA);
+						numIn = clipFace(in, numIn, planeNormal, -dot3F4(aw, planeNormal), out, (int)room);
+						b4_cuFloat4* tmp = in;
+						in = out;
+						out = tmp;
+					}
+					const float planeEq = -dot3F4(normalA, scratch.polygonA[0]);
+					for (int j = 0; j < numIn; ++j)
+					{
+						float depth = dot3F4(normalA, in[j]) + planeEq;
+						if (depth <= minDist)
+							depth = minDist;
+						if (depth <= maxDist)
+							out[numPoints++] = b4_cuMakeFloat4(in[j].x, in[j].y, in[j].z, depth);
+					}
+					points = out;
+				}
+			}
+		}
+
+		//	Record kept pair normal/flag for DAT keptPairs (matching processCompoundPairsKernelOne).
+		t.gpuCompoundSepNormalsOut[i] = sep;
+		t.gpuHasCompoundSepNormalsOut[i] = 1;
+
+		if (haveEntry && !(taken && numPoints == 0))
+			b4_cuSatCacheInsert(tables.nextKeys, tables.nextEntries, tables.nextCapacity, key, entry,
+								t.satCache.overflow);
+
+		if (numPoints > 0)
+		{
+			b4_cuInt4 contactIdx = b4_cuMakeInt4(0, 1, 2, 3);
+			const int numReduced = extractManifoldSequentialGlobal(points, numPoints, -contactNormal, &contactIdx);
+			c.m_worldNormalOnB = contactNormal;
+			c.m_restituitionCoeffCmp = (unsigned short)(0.f * 0xffff);
+			c.m_frictionCoeffCmp = (unsigned short)(0.7f * 0xffff);
+			c.m_batchIdx = i;
+			c.m_bodyAPtrAndSignBit = rbA.m_invMass == 0.f ? -bodyA : bodyA;
+			c.m_bodyBPtrAndSignBit = rbB.m_invMass == 0.f ? -bodyB : bodyB;
+			c.m_childIndexA = childA;
+			c.m_childIndexB = childB;
+			c.m_unused1 = 0;
+			c.m_unused2 = 0;
+			const int idx[4] = {contactIdx.x, contactIdx.y, contactIdx.z, contactIdx.w};
+			for (int j = 0; j < numReduced && j < 4; ++j)
+				c.m_worldPosB[j] = points[idx[j]];
+			GET_NPOINTS(c) = (float)numReduced;
+			++count;
+		}
+	}
+	t.scratch->chunkCounts[chunk] = count;
+	if (others)
+		t.otherPairs->fetch_add(others, std::memory_order_relaxed);
+}
+
+void compoundHullCopy(void* context, size_t chunk)
+{
+	const CompoundHullTask& t = *static_cast<const CompoundHullTask*>(context);
+	const int first = (int)chunk * kHullPairChunk;
+	const int last = std::min(t.numCompoundPairs, first + kHullPairChunk);
+	int dst = t.firstContact + t.scratch->chunkCounts[chunk];
+	for (int i = first; i < last; ++i)
+	{
+		const b4_cuContact4Data& c = t.scratch->pairContacts[(size_t)i];
+		if (!(GET_NPOINTS(c) > 0.f))
+			continue;
+		if (dst < t.contactCapacity)
+			t.contactsOut[dst] = c;
+		++dst;
+	}
+}
+}  // namespace
+
+int compoundHullContactsCpu(HullHullCpuScratch& scratch, const b4_cuInt4* compoundPairs, int numCompoundPairs,
+							const b4_cuRigidBodyData_t* rigidBodies, const b4_cuCollidable_t* collidables,
+							const b4_cuConvexPolyhedronData_t* convexShapes, int numConvexShapes,
+							const b4_cuFloat4* vertices, const b4_cuFloat4* uniqueEdges, const b4_cuGpuFace_t* faces,
+							const int* indices, const b4_cuGpuChildShape_t* gpuChildShapes,
+							const b4_cuSpeculative& speculative, b4_cuFloat4* gpuCompoundSepNormalsOut,
+							int* gpuHasCompoundSepNormalsOut, struct b4_cuContact4Data* contactsOut, int* nContactsOut,
+							int contactCapacity)
+{
+	if (numCompoundPairs <= 0)
+		return 0;
+	const float speculativeDistance = speculative.convexGpu ? *speculative.convexGpu : speculative.convex;
+	const float* convexBodies = speculative.convexBodies;
+
+	//	Ensure faceSkip is populated for all convex shapes.
+	if (scratch.faceSkipShapes != convexShapes || (int)scratch.faceSkip.size() != numConvexShapes ||
+		scratch.faceSkipFaces != faces)
+	{
+		scratch.faceSkip.assign((size_t)numConvexShapes, 0);
+		for (int h = 0; h < numConvexShapes; ++h)
+		{
+			const b4_cuConvexPolyhedronData_t& hull = convexShapes[h];
+			const int n = std::min(hull.m_numFaces, 64);
+			for (int i = 0; i < n; ++i)
+			{
+				const b4_cuFloat4& p = faces[hull.m_faceOffset + i].m_plane;
+				for (int j = 0; j < i; ++j)
+				{
+					const b4_cuFloat4& q = faces[hull.m_faceOffset + j].m_plane;
+					if (q.x == -p.x && q.y == -p.y && q.z == -p.z && !((scratch.faceSkip[(size_t)h] >> j) & 1))
+					{
+						scratch.faceSkip[(size_t)h] |= 1ull << i;
+						break;
+					}
+				}
+			}
+		}
+		scratch.faceSkipShapes = convexShapes;
+		scratch.faceSkipFaces = faces;
+	}
+
+	//	Precompute local-space 8-wide SoA vertices per convex hull (enables O(1) cached-axis checks without toWorld).
+	if (scratch.localSoaShapes != convexShapes || (int)scratch.localSoaOffset.size() != numConvexShapes ||
+		scratch.localSoaVertices != vertices)
+	{
+		scratch.localSoaOffset.assign((size_t)numConvexShapes, 0);
+		scratch.localSoaBlocks.assign((size_t)numConvexShapes, 0);
+		size_t totalFloats = 0;
+		for (int h = 0; h < numConvexShapes; ++h)
+		{
+			const int n = convexShapes[h].m_numVertices;
+			if (n > 0 && n <= 512)
+			{
+				const int blocks = (n + 7) / 8;
+				scratch.localSoaOffset[(size_t)h] = (int)totalFloats;
+				scratch.localSoaBlocks[(size_t)h] = blocks;
+				totalFloats += (size_t)blocks * 24;
+			}
+		}
+		scratch.localSoaData.resizeNoInit(std::max<size_t>(totalFloats, 1));
+		for (int h = 0; h < numConvexShapes; ++h)
+		{
+			const int blocks = scratch.localSoaBlocks[(size_t)h];
+			if (blocks <= 0)
+				continue;
+			const b4_cuConvexPolyhedronData_t& hull = convexShapes[h];
+			const b4_cuFloat4* v = vertices + hull.m_vertexOffset;
+			float* base = scratch.localSoaData.data() + scratch.localSoaOffset[(size_t)h];
+			for (int i = 0; i < blocks * 8; ++i)
+			{
+				const b4_cuFloat4 p = v[i < hull.m_numVertices ? i : 0];
+				float* bk = base + (size_t)(i / 8) * 24;
+				bk[i % 8] = p.x;
+				bk[8 + i % 8] = p.y;
+				bk[16 + i % 8] = p.z;
+			}
+		}
+		scratch.localSoaShapes = convexShapes;
+		scratch.localSoaVertices = vertices;
+	}
+
+	//	Separate SAT cache tables for compound child pairs (so hullHullContactsCpu's tables stay untouched).
+	b4_cuSatCache satCache = {};
+	if (!scratch.satCacheOn)
+	{
+		scratch.compoundSatCapacity[0] = scratch.compoundSatCapacity[1] = 0;
+	}
+	else
+	{
+		const int prev = scratch.compoundSatCurrent, cur = 1 - prev;
+		if (scratch.compoundSatCapacity[cur] < 2 * numCompoundPairs)
+		{
+			int capacity = std::max(1024, 2 * scratch.compoundSatCapacity[cur]);
+			while (capacity < 2 * numCompoundPairs)
+				capacity <<= 1;
+			scratch.compoundSatKeys[cur].resizeNoInit((size_t)capacity);
+			scratch.compoundSatEntries[cur].resizeNoInit((size_t)capacity);
+			std::fill(scratch.compoundSatKeys[cur].data(), scratch.compoundSatKeys[cur].data() + capacity,
+					  B4_SAT_CACHE_EMPTY);
+			scratch.compoundSatCapacity[cur] = capacity;
+		}
+		const int capacity = scratch.compoundSatCapacity[cur];
+		scratch.compoundSatCurrent = cur;
+		satCache.keys = scratch.compoundSatKeys[cur].data();
+		satCache.entries = scratch.compoundSatEntries[cur].data();
+		satCache.capacity = capacity;
+		satCache.prevKeys = scratch.compoundSatCapacity[prev] > 0 ? scratch.compoundSatKeys[prev].data() : nullptr;
+		satCache.prevEntries =
+			scratch.compoundSatCapacity[prev] > 0 ? scratch.compoundSatEntries[prev].data() : nullptr;
+		satCache.prevCapacity = scratch.compoundSatCapacity[prev];
+		satCache.overflow = &scratch.satCacheOverflow;
+		satCache.slop = B4_SAT_CACHE_SLOP;
+	}
+
+	const size_t chunks = (size_t)(numCompoundPairs + kHullPairChunk - 1) / kHullPairChunk;
+	if (scratch.pairContacts.size() < (size_t)numCompoundPairs)
+		scratch.pairContacts.resize((size_t)numCompoundPairs);
+	scratch.chunkCounts.resize(chunks);
+
+	std::atomic<int> otherPairs{0};
+	const int firstContact = *nContactsOut;
+	CompoundHullTask task{&scratch,
+						  compoundPairs,
+						  numCompoundPairs,
+						  rigidBodies,
+						  collidables,
+						  convexShapes,
+						  vertices,
+						  uniqueEdges,
+						  faces,
+						  indices,
+						  gpuChildShapes,
+						  speculativeDistance,
+						  convexBodies,
+						  scratch.faceSkip.data(),
+						  satCache,
+						  gpuCompoundSepNormalsOut,
+						  gpuHasCompoundSepNormalsOut,
+						  contactsOut,
+						  firstContact,
+						  contactCapacity,
+						  &otherPairs};
+	mmp_cpu::parallelFor(chunks, compoundHullChunk, &task);
+
+	if (satCache.prevKeys)
+	{
+		struct Clear
+		{
+			unsigned long long* keys;
+			int count;
+			static void run(void* context, size_t chunk)
+			{
+				const Clear& c = *static_cast<const Clear*>(context);
+				const size_t first = chunk * kSatClearChunk;
+				const size_t last = std::min((size_t)c.count, first + kSatClearChunk);
+				std::fill(c.keys + first, c.keys + last, B4_SAT_CACHE_EMPTY);
+			}
+		};
+		Clear clear{const_cast<unsigned long long*>(satCache.prevKeys), satCache.prevCapacity};
+		mmp_cpu::parallelFor(((size_t)clear.count + kSatClearChunk - 1) / kSatClearChunk, Clear::run, &clear);
+	}
+
+	int total = 0;
+	for (size_t k = 0; k < chunks; ++k)
+	{
+		const int n = scratch.chunkCounts[k];
+		scratch.chunkCounts[k] = total;
+		total += n;
+	}
+	if (total > 0)
+		mmp_cpu::parallelFor(chunks, compoundHullCopy, &task);
+	*nContactsOut += total;
+	return otherPairs.load(std::memory_order_relaxed);
+}
 #endif
 
 }  // namespace b4_cuda

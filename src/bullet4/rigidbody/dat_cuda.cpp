@@ -173,8 +173,95 @@ struct b4_DatCUDA::Impl
 			  int extraSlots, float isotropic, float dt, const b4_DatCUDA::Settings& s, cudaStream_t stream,
 			  const int* gate, int perBodyFlag)
 	{
+#ifdef B4_CPU
+		if (gate && *gate <= 0)
+			return;
+		const int liveManifolds =
+			(manifolds > 0 && gCount) ? std::min(std::max(*gCount, 0), manifolds) : std::max(manifolds, 0);
+		const int liveExtra =
+			(extraSlots > 0 && extraCount) ? std::min(std::max(*extraCount, 0), extraSlots) : std::max(extraSlots, 0);
+		const int n = numBodies;
+		const int total = liveManifolds + liveExtra;  //	(contiguous on CPU: zero empty slots in the loops below)
+		if (liveManifolds > 0)
+			b4_cuda::dat::truncatePairs(liveManifolds, gCount, contacts, bodies, b, hulls, s.skin, s.gamma, s.samples,
+										 pairs, stream, gate);
+		if (liveExtra > 0)
+		{
+			const b4_cuda::dat::PairBuffers after = {pairs.body + 8 * (size_t)liveManifolds, pairs.n + liveManifolds,
+													  pairs.overlap + liveManifolds, pairs.share + liveManifolds};
+			b4_cuda::dat::truncatePairs(liveExtra, extraCount, extra, bodies, b, hulls, s.skin, s.gamma, s.samples,
+										 after, stream, gate);
+		}
+		const int rounds = s.project ? std::max(1, std::min(s.rounds, kMaxRounds)) : 0;
+		check(cudaMemsetAsync(fallback, 0, std::max(n, 1) * sizeof(int), stream), "cudaMemsetAsync");
+		check(cudaMemsetAsync(counters->failures, 0, sizeof(host.failures), stream), "cudaMemsetAsync");
+		check(cudaMemsetAsync(worldFailed, 0, numWorlds * sizeof(int), stream), "cudaMemsetAsync");
+		for (int r = 0; r < rounds; r++)
+		{
+			const int* roundGate = r == 0 ? gate : counters->failures + (r - 1);
+			if (roundGate && *roundGate <= 0)
+				break;
+			b4_cuda::dat::startCandidates(n, bodies, b, stream, roundGate);
+			if (total > 0)
+			{
+				b4_cuda::dat::placePlanes(total, pairs, bodies, b, hulls, s.skin, planes, stream, roundGate);
+				bool converged = false;
+				for (int p = 0; p < s.passes; p++)
+				{
+					if (b.lsSums)  //	(projector "ls": every crossed plane of a body at once)
+					{
+						b4_cuda::dat::lsAccumulate(2 * total, planes, bodies, hulls, b, stream, roundGate);
+						bool anyCrossed = false;
+						for (int bi = 0; bi < n; ++bi)
+						{
+							if (b.lsSums[(size_t)bi * b4_cuda::dat::kLsSums + b4_cuda::dat::kLsMaxExcessOffset] > 0)
+							{
+								anyCrossed = true;
+								break;
+							}
+						}
+						if (!anyCrossed)
+						{
+							//	Zero planes crossed: lsProject, remaining passes, and trailing planeExcess are no-ops.
+							converged = true;
+							break;
+						}
+						b4_cuda::dat::lsProject(n, bodies, b, stream, roundGate);
+					}
+					else
+					{
+						b4_cuda::dat::planeExcess(2 * total, planes, hulls, b, stream, roundGate);
+						bool anyCrossed = false;
+						for (int bi = 0; bi < n; ++bi)
+						{
+							if (b.bodyKey[bi] != 0ull)
+							{
+								anyCrossed = true;
+								break;
+							}
+						}
+						if (!anyCrossed)
+						{
+							converged = true;
+							break;
+						}
+						b4_cuda::dat::projectBodies(n, planes, bodies, hulls, b, stream, roundGate);
+					}
+				}
+				//	(left in bodyKey: still across)
+				if (!converged)
+					b4_cuda::dat::planeExcess(2 * total, planes, hulls, b, stream, roundGate);
+			}
+			b4_cuda::dat::markFallback(n, bodies, b, isotropic, perBodyFlag, counters->failures, r, rounds - 1,
+										stream, roundGate);
+		}
+		b4_cuda::dat::applyTruncation(n, bodies, b, isotropic, perBodyFlag, dt, s.project ? 0 : 1, counters->failures,
+									   std::max(rounds - 1, 0), (s.displacement && !s.project) ? 1 : 0, counters->stats,
+									   &counters->minT, s.motionHistory ? 1 : 0, s.perTable ? 1 : 0, stream, gate);
+#else
 		const int n = numBodies;
 		const int total = manifolds + extraSlots;  //	(the pairs' room is grown before: afterStep)
+		const int* liveCount = (extraSlots == 0) ? gCount : nullptr;
 		if (manifolds > 0)
 			b4_cuda::dat::truncatePairs(manifolds, gCount, contacts, bodies, b, hulls, s.skin, s.gamma, s.samples,
 										 pairs, stream, gate);
@@ -196,22 +283,22 @@ struct b4_DatCUDA::Impl
 			b4_cuda::dat::startCandidates(n, bodies, b, stream, roundGate);
 			if (total > 0)
 			{
-				b4_cuda::dat::placePlanes(total, pairs, bodies, b, hulls, s.skin, planes, stream, roundGate);
+				b4_cuda::dat::placePlanes(total, pairs, bodies, b, hulls, s.skin, planes, stream, roundGate, liveCount);
 				for (int p = 0; p < s.passes; p++)
 				{
 					if (b.lsSums)  //	(projector "ls": every crossed plane of a body at once)
 					{
-						b4_cuda::dat::lsAccumulate(2 * total, planes, bodies, hulls, b, stream, roundGate);
+						b4_cuda::dat::lsAccumulate(2 * total, planes, bodies, hulls, b, stream, roundGate, liveCount);
 						b4_cuda::dat::lsProject(n, bodies, b, stream, roundGate);
 					}
 					else
 					{
-						b4_cuda::dat::planeExcess(2 * total, planes, hulls, b, stream, roundGate);
+						b4_cuda::dat::planeExcess(2 * total, planes, hulls, b, stream, roundGate, liveCount);
 						b4_cuda::dat::projectBodies(n, planes, bodies, hulls, b, stream, roundGate);
 					}
 				}
 				//	(left in bodyKey: still across)
-				b4_cuda::dat::planeExcess(2 * total, planes, hulls, b, stream, roundGate);
+				b4_cuda::dat::planeExcess(2 * total, planes, hulls, b, stream, roundGate, liveCount);
 			}
 			b4_cuda::dat::markFallback(n, bodies, b, isotropic, perBodyFlag, counters->failures, r, rounds - 1,
 										stream, roundGate);
@@ -219,6 +306,7 @@ struct b4_DatCUDA::Impl
 		b4_cuda::dat::applyTruncation(n, bodies, b, isotropic, perBodyFlag, dt, s.project ? 0 : 1, counters->failures,
 									   std::max(rounds - 1, 0), (s.displacement && !s.project) ? 1 : 0, counters->stats,
 									   &counters->minT, s.motionHistory ? 1 : 0, s.perTable ? 1 : 0, stream, gate);
+#endif
 	}
 };
 
@@ -416,7 +504,14 @@ void b4_DatCUDA::afterStep(b4_cuRigidBodyData* bodies, const b4_cuContact4Data* 
 											  s.isotropicFromReach, m.isoMask, m.isoBody, stream);
 		if (withKept)
 		{
+#ifdef B4_CPU
+			const int liveKept = std::min(kept->capacity, std::max(*kept->count, 0));
+			const int liveWords = (liveKept + 31) / 32;
+			if (liveWords > 0)
+				check(cudaMemsetAsync(m.added, 0, (size_t)liveWords * sizeof(unsigned), stream), "cudaMemsetAsync");
+#else
 			check(cudaMemsetAsync(m.added, 0, words * sizeof(unsigned), stream), "cudaMemsetAsync");
+#endif
 			check(cudaMemsetAsync(m.extraCount, 0, sizeof(int), stream), "cudaMemsetAsync");
 		}
 		m.pass(bodies, contacts, gCount, slots, 0, isotropic, dt, s, stream, nullptr, perBodyFlag);
@@ -433,6 +528,10 @@ void b4_DatCUDA::afterStep(b4_cuRigidBodyData* bodies, const b4_cuContact4Data* 
 									 reinterpret_cast<const b4_cuFloat4*>(kept->normals), kept->kept, bodies, m.hulls,
 									 tol, m.added, m.extra, m.extraCount, m.extraCapacity, m.found,
 									 &m.counters->keptDropped, stream);
+#ifdef B4_CPU
+			if (*m.found == 0)
+				break;
+#endif
 			b4_cuda::dat::sortKept(m.extraCapacity, m.extraCount, m.found, m.extra, m.extraScratch, stream);
 			m.pass(bodies, contacts, gCount, slots, m.extraCapacity, isotropic, dt, s, stream, m.found, perBodyFlag);
 		}

@@ -996,51 +996,54 @@ __global__ void datKeptPairs(int capacity, const int* count, const int* pairs, c
 							 const int* kept, const b4_cuRigidBodyData* bodies, Hulls h, float tol, unsigned* added,
 							 b4_cuContact4Data* out, int* outCount, int outCapacity, int* found, int* dropped)
 {
-	const int i = blockIdx.x * blockDim.x + threadIdx.x;
-	if (i >= capacity || i >= count[0] || kept[i] == 0 || (added[i >> 5] & (1u << (i & 31))) != 0)
-		return;
-	const int* p = pairs + 4 * i;
-	const int a = p[0], b = p[1];
-	if (!(bodies[a].m_invMass > 0.f) && !(bodies[b].m_invMass > 0.f))
-		return;
-	//	(as datHullOverlaps: the two hulls' overlap along the pair's normal, from A to B, at the current poses)
-	const V3 n = -normalize3(v3(normals[i]));
-	Side A, B;
-	if (!pairHulls(a, p[2], b, p[3], bodies, h, &A, &B))
-		return;
-	const V3 o = v3(bodies[a].m_pos);
-	const Q qa = q4(bodies[a].m_quat), qb = q4(bodies[b].m_quat);
-	const V3 pb = v3(bodies[b].m_pos) - o;
-	float maxA = -1.0e30f;
-	for (int k = A.start; k < A.end; k++)
-		maxA = mx(maxA, dot3(n, qrotate(qa, vertex(h, k, A.child))));
-	float minB = 1.0e30f;
-	for (int k = B.start; k < B.end; k++)
-		minB = mn(minB, dot3(n, pb + qrotate(qb, vertex(h, k, B.child))));
-	if (!(maxA - minB > tol))
-		return;
-	const int at = atomicAdd(outCount, 1);
-	if (at >= outCapacity)
+	const int n = liveItems(capacity, count, 1);
+	for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
 	{
-		atomicAdd(dropped, 1);  //	(past the room: not checked this step)
-		return;
+		if (kept[i] == 0 || (added[i >> 5] & (1u << (i & 31))) != 0)
+			continue;
+		const int* p = pairs + 4 * i;
+		const int a = p[0], b = p[1];
+		if (!(bodies[a].m_invMass > 0.f) && !(bodies[b].m_invMass > 0.f))
+			continue;
+		//	(as datHullOverlaps: the two hulls' overlap along the pair's normal, from A to B, at the current poses)
+		const V3 normal = -normalize3(v3(normals[i]));
+		Side A, B;
+		if (!pairHulls(a, p[2], b, p[3], bodies, h, &A, &B))
+			continue;
+		const V3 o = v3(bodies[a].m_pos);
+		const Q qa = q4(bodies[a].m_quat), qb = q4(bodies[b].m_quat);
+		const V3 pb = v3(bodies[b].m_pos) - o;
+		float maxA = -1.0e30f;
+		for (int k = A.start; k < A.end; k++)
+			maxA = mx(maxA, dot3(normal, qrotate(qa, vertex(h, k, A.child))));
+		float minB = 1.0e30f;
+		for (int k = B.start; k < B.end; k++)
+			minB = mn(minB, dot3(normal, pb + qrotate(qb, vertex(h, k, B.child))));
+		if (!(maxA - minB > tol))
+			continue;
+		const int at = atomicAdd(outCount, 1);
+		if (at >= outCapacity)
+		{
+			atomicAdd(dropped, 1);  //	(past the room: not checked this step)
+			continue;
+		}
+		b4_cuContact4Data& c = out[at];
+		const b4_cuFloat4 nb = normals[i];
+		c.m_worldNormalOnB = b4_cuMakeFloat4(nb.x, nb.y, nb.z, 1.f);  //	(one point: DAT reads the pair and the normal)
+		for (int k = 0; k < 4; k++)
+			c.m_worldPosB[k] = b4_cuMakeFloat4(o.x + pb.x, o.y + pb.y, o.z + pb.z, 0.f);
+		c.m_restituitionCoeffCmp = 0;
+		c.m_frictionCoeffCmp = 0;
+		c.m_batchIdx = i;
+		c.m_bodyAPtrAndSignBit = bodies[a].m_invMass == 0.f ? -a : a;
+		c.m_bodyBPtrAndSignBit = bodies[b].m_invMass == 0.f ? -b : b;
+		c.m_childIndexA = p[2];
+		c.m_childIndexB = p[3];
+		c.m_unused1 = 0;
+		c.m_unused2 = 0;
+		atomicOr(added + (i >> 5), 1u << (i & 31));
+		*found = 1;
 	}
-	b4_cuContact4Data& c = out[at];
-	const b4_cuFloat4 nb = normals[i];
-	c.m_worldNormalOnB = b4_cuMakeFloat4(nb.x, nb.y, nb.z, 1.f);  //	(one point: DAT reads the pair and the normal)
-	for (int k = 0; k < 4; k++)
-		c.m_worldPosB[k] = b4_cuMakeFloat4(o.x + pb.x, o.y + pb.y, o.z + pb.z, 0.f);
-	c.m_restituitionCoeffCmp = 0;
-	c.m_frictionCoeffCmp = 0;
-	c.m_batchIdx = i;
-	c.m_bodyAPtrAndSignBit = bodies[a].m_invMass == 0.f ? -a : a;
-	c.m_bodyBPtrAndSignBit = bodies[b].m_invMass == 0.f ? -b : b;
-	c.m_childIndexA = p[2];
-	c.m_childIndexB = p[3];
-	c.m_unused1 = 0;
-	c.m_unused2 = 0;
-	atomicOr(added + (i >> 5), 1u << (i & 31));
-	*found = 1;
 }
 
 //	One block: a bitonic sort of (pair index, slot) keys in shared memory, then the manifolds moved through scratch.
@@ -1087,6 +1090,13 @@ __global__ void datSortKept(int capacity, const int* outCount, const int* found,
 
 constexpr int kBlock = 128;
 int blocks(int n) { return (n + kBlock - 1) / kBlock; }
+#ifdef B4_CPU
+inline bool gateClosed(const int* gate) { return gate && *gate <= 0; }
+inline long long cpuLive(int n, const int* count, int per)
+{
+	return count ? std::min<long long>(n, (long long)per * std::max(count[0], 0)) : (long long)n;
+}
+#endif
 }  // namespace
 
 void keepStart(int numBodies, const b4_cuRigidBodyData* bodies, const BodyBuffers& b, cudaStream_t stream)
@@ -1138,6 +1148,11 @@ void truncatePairs(int slots, const int* gCount, const b4_cuContact4Data* contac
 {
 	if (slots <= 0)
 		return;
+#ifdef B4_CPU
+	if (gateClosed(gate))
+		return;
+	mmp_cpu::ThreadLimit limit(slots);
+#endif
 	if (h.faces)
 		B4_LAUNCH(datTruncatePairs<true>, blocks(slots), kBlock, 0, stream)(slots, gCount, contacts, bodies, b, h,
 																			  skin, gamma, samples, pairs, gate);
@@ -1148,8 +1163,14 @@ void truncatePairs(int slots, const int* gCount, const b4_cuContact4Data* contac
 
 void startCandidates(int numBodies, const b4_cuRigidBodyData* bodies, const BodyBuffers& b, cudaStream_t stream, const int* gate)
 {
-	if (numBodies > 0)
-		B4_LAUNCH(datStartCandidates, blocks(numBodies), kBlock, 0, stream)(numBodies, bodies, b, gate);
+	if (numBodies <= 0)
+		return;
+#ifdef B4_CPU
+	if (gateClosed(gate))
+		return;
+	mmp_cpu::ThreadLimit limit(numBodies);
+#endif
+	B4_LAUNCH(datStartCandidates, blocks(numBodies), kBlock, 0, stream)(numBodies, bodies, b, gate);
 }
 
 int strideBlocks(int n, const int* count, int per)
@@ -1169,57 +1190,108 @@ void placePlanes(int slots, const PairBuffers& pairs, const b4_cuRigidBodyData* 
 				 const Hulls& h, float skin, const PlaneBuffers& planes, cudaStream_t stream, const int* gate,
 				 const int* count)
 {
+#ifdef B4_CPU
+	if (gateClosed(gate))
+		return;
+#endif
 	const int grid = slots > 0 ? strideBlocks(slots, count, 1) : 0;
 	if (grid > 0)
+	{
+#ifdef B4_CPU
+		mmp_cpu::ThreadLimit limit(cpuLive(slots, count, 1));
+#endif
 		B4_LAUNCH(datPlacePlanes, grid, kBlock, 0, stream)(slots, pairs, bodies, b, h, skin, planes, gate, count);
+	}
 }
 
 void planeExcess(int numPlanes, const PlaneBuffers& planes, const Hulls& h, const BodyBuffers& b, cudaStream_t stream,
 				 const int* gate, const int* pairCount)
 {
+#ifdef B4_CPU
+	if (gateClosed(gate))
+		return;
+#endif
 	const int grid = numPlanes > 0 ? strideBlocks(numPlanes, pairCount, 2) : 0;
 	if (grid > 0)
+	{
+#ifdef B4_CPU
+		mmp_cpu::ThreadLimit limit(cpuLive(numPlanes, pairCount, 2));
+#endif
 		B4_LAUNCH(datPlaneExcess, grid, kBlock, 0, stream)(numPlanes, planes, h, b, gate, pairCount);
+	}
 }
 
 void projectBodies(int numBodies, const PlaneBuffers& planes, const b4_cuRigidBodyData* bodies, const Hulls& h,
 				   const BodyBuffers& b, cudaStream_t stream, const int* gate)
 {
-	if (numBodies > 0)
-		B4_LAUNCH(datProjectBodies, blocks(numBodies), kBlock, 0, stream)(numBodies, planes, bodies, h, b, gate);
+	if (numBodies <= 0)
+		return;
+#ifdef B4_CPU
+	if (gateClosed(gate))
+		return;
+	mmp_cpu::ThreadLimit limit(numBodies);
+#endif
+	B4_LAUNCH(datProjectBodies, blocks(numBodies), kBlock, 0, stream)(numBodies, planes, bodies, h, b, gate);
 }
 
 void lsAccumulate(int numPlanes, const PlaneBuffers& planes, const b4_cuRigidBodyData* bodies, const Hulls& h,
 				  const BodyBuffers& b, cudaStream_t stream, const int* gate, const int* pairCount)
 {
+#ifdef B4_CPU
+	if (gateClosed(gate))
+		return;
+#endif
 	const int grid = numPlanes > 0 ? strideBlocks(numPlanes, pairCount, 2) : 0;
 	if (grid > 0)
+	{
+#ifdef B4_CPU
+		mmp_cpu::ThreadLimit limit(cpuLive(numPlanes, pairCount, 2));
+#endif
 		B4_LAUNCH(datLsAccumulate, grid, kBlock, 0, stream)(numPlanes, planes, bodies, h, b, gate, pairCount);
+	}
 }
 
 void lsProject(int numBodies, const b4_cuRigidBodyData* bodies, const BodyBuffers& b, cudaStream_t stream,
 			   const int* gate)
 {
-	if (numBodies > 0)
-		B4_LAUNCH(datLsProject, blocks(numBodies), kBlock, 0, stream)(numBodies, bodies, b, gate);
+	if (numBodies <= 0)
+		return;
+#ifdef B4_CPU
+	if (gateClosed(gate))
+		return;
+	mmp_cpu::ThreadLimit limit(numBodies);
+#endif
+	B4_LAUNCH(datLsProject, blocks(numBodies), kBlock, 0, stream)(numBodies, bodies, b, gate);
 }
 
 void markFallback(int numBodies, const b4_cuRigidBodyData* bodies, const BodyBuffers& b, float isotropicAll,
 				  int perBody, int* failures, int round, int last, cudaStream_t stream, const int* gate)
 {
-	if (numBodies > 0)
-		B4_LAUNCH(datMarkFallback, blocks(numBodies), kBlock, 0, stream)(numBodies, bodies, b, isotropicAll, perBody,
-																		   failures, round, last, gate);
+	if (numBodies <= 0)
+		return;
+#ifdef B4_CPU
+	if (gateClosed(gate))
+		return;
+	mmp_cpu::ThreadLimit limit(numBodies);
+#endif
+	B4_LAUNCH(datMarkFallback, blocks(numBodies), kBlock, 0, stream)(numBodies, bodies, b, isotropicAll, perBody,
+																	   failures, round, last, gate);
 }
 
 void applyTruncation(int numBodies, b4_cuRigidBodyData* bodies, const BodyBuffers& b, float isotropicAll, int perBody,
 					 float dt, int everyone, const int* failures, int last, int fromDisplacement, int* stats, float* minT,
 					 int motionHistory, int perTable, cudaStream_t stream, const int* gate)
 {
-	if (numBodies > 0)
-		B4_LAUNCH(datApplyTruncation, blocks(numBodies), kBlock, 0, stream)(
-			numBodies, bodies, b, isotropicAll, perBody, dt, everyone, failures, last, fromDisplacement, stats, minT,
-			motionHistory, perTable, gate);
+	if (numBodies <= 0)
+		return;
+#ifdef B4_CPU
+	if (gateClosed(gate))
+		return;
+	mmp_cpu::ThreadLimit limit(numBodies);
+#endif
+	B4_LAUNCH(datApplyTruncation, blocks(numBodies), kBlock, 0, stream)(
+		numBodies, bodies, b, isotropicAll, perBody, dt, everyone, failures, last, fromDisplacement, stats, minT,
+		motionHistory, perTable, gate);
 }
 
 void hullOverlaps(int slots, const int* gCount, const b4_cuContact4Data* contacts, const b4_cuRigidBodyData* bodies,
@@ -1233,16 +1305,25 @@ void keptPairs(int capacity, const int* count, const int* pairs, const b4_cuFloa
 			   const b4_cuRigidBodyData* bodies, const Hulls& h, float tol, unsigned* added, b4_cuContact4Data* out,
 			   int* outCount, int outCapacity, int* found, int* dropped, cudaStream_t stream)
 {
-	if (capacity > 0)
-		B4_LAUNCH(datKeptPairs, blocks(capacity), kBlock, 0, stream)(capacity, count, pairs, normals, kept, bodies, h,
-																	  tol, added, out, outCount, outCapacity, found,
-																	  dropped);
+	const int grid = capacity > 0 ? strideBlocks(capacity, count, 1) : 0;
+	if (grid > 0)
+	{
+#ifdef B4_CPU
+		mmp_cpu::ThreadLimit limit(cpuLive(capacity, count, 1));
+#endif
+		B4_LAUNCH(datKeptPairs, grid, kBlock, 0, stream)(capacity, count, pairs, normals, kept, bodies, h,
+														 tol, added, out, outCount, outCapacity, found, dropped);
+	}
 }
 
 void sortKept(int capacity, const int* outCount, const int* found, b4_cuContact4Data* out,
 			  b4_cuContact4Data* scratch, cudaStream_t stream)
 {
 	capacity = std::min(capacity, kKeptSortRoom);
+#ifdef B4_CPU
+	if ((found && *found == 0) || (outCount && *outCount < 2))
+		return;
+#endif
 	if (capacity > 1)
 #ifdef __EMSCRIPTEN__
 		B4_LAUNCH_COOP(datSortKept, 1, 1, 0, stream)(capacity, outCount, found, out, scratch);

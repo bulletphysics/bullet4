@@ -3067,10 +3067,14 @@ size_t reduceManifolds(int capacity, const b4_cuContact4Data* contacts, const in
 	const int blocks = (capacity + kReduceBlock - 1) / kReduceBlock;
 	B4_LAUNCH(reduceMarkKernel, blocks, kReduceBlock, 0, stream)(capacity, contacts, gCount, max(threshold, 1), bodies,
 														 collidableFlags, outCount, reducedAt, bigStarts, numBig);
-#ifdef __EMSCRIPTEN__
-	B4_LAUNCH_COOP(reduceGroupsKernel, kReduceBlocks, 1, 0, stream)(capacity, contacts, gCount, bodies, h,
-																	min(max(cells, 1), kReduceMaxCells), outCount,
-																	reducedAt, bigStarts, numBig, scratch);
+#ifdef B4_CPU
+	//	On the CPU engine, numBig is host memory and reduceMarkKernel has finished: launch only the big groups
+	//	present, with 1 thread per group (avoids 128-fiber cooperative switching while staying bit-identical).
+	const int groupBlocks = std::min(std::max(*numBig, 0), kReduceBlocks);
+	if (groupBlocks > 0)
+		B4_LAUNCH_COOP(reduceGroupsKernel, groupBlocks, 1, 0, stream)(capacity, contacts, gCount, bodies, h,
+																	  min(max(cells, 1), kReduceMaxCells), outCount,
+																	  reducedAt, bigStarts, numBig, scratch);
 #else
 	B4_LAUNCH_COOP(reduceGroupsKernel, kReduceBlocks, kReduceBlock, 0, stream)(capacity, contacts, gCount, bodies, h,
 																	min(max(cells, 1), kReduceMaxCells), outCount,

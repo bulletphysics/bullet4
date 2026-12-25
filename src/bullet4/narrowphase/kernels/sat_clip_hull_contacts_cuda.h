@@ -124,9 +124,17 @@ struct HullHullCpuScratch
 	b4_Array<b4_cuSatCacheEntry> satEntries[2];
 	int satCapacity[2] = {0, 0};
 	int satCurrent = 0;
+	b4_Array<unsigned long long> compoundSatKeys[2];
+	b4_Array<b4_cuSatCacheEntry> compoundSatEntries[2];
+	int compoundSatCapacity[2] = {0, 0};
+	int compoundSatCurrent = 0;
 	int satCacheOverflow = 0;  //	inserts that found no room, so far
 	bool satCacheOn = false;
-	void clearSatCache() { satCapacity[0] = satCapacity[1] = 0; }
+	void clearSatCache()
+	{
+		satCapacity[0] = satCapacity[1] = 0;
+		compoundSatCapacity[0] = compoundSatCapacity[1] = 0;
+	}
 	//	The hull pairs that take GJK / EPA (support_contacts_cuda.h), set by the caller for the call: each collidable's
 	//	support shape (-1 none), the shapes, and whether every hull pair does
 	const int* supportIndex = nullptr;
@@ -160,6 +168,20 @@ int concaveHullContactsCpu(HullHullCpuScratch& scratch, b4_cuInt4* concavePairs,
 						   const int* indices, const b4_cuGpuChildShape_t* gpuChildShapes,
 						   const b4_cuFloat4* aabbsMinMax, const b4_cuSpeculative& speculative,
 						   struct b4_cuContact4Data* contactsOut, int* nContactsOut, int contactCapacity);
+
+///	The CPU backend's fused compound child hull-hull narrowphase: SAT (with per-child-pair SAT cache, precomputed
+///	8-wide SoA projections, opposite-face skipping, and Gauss-map edge pruning) + Box3D contact feature selection +
+///	local-scratch face clipping + 4-point reduction in one deterministic parallel pass. Still populates
+///	gpuCompoundSepNormalsOut and gpuHasCompoundSepNormalsOut so DAT keptPairs sees the exact same kept child pairs.
+///	Returns the count of non-hull compound pairs that still need processCompoundPairsPrimitivesKernel.
+int compoundHullContactsCpu(HullHullCpuScratch& scratch, const b4_cuInt4* compoundPairs, int numCompoundPairs,
+							const b4_cuRigidBodyData_t* rigidBodies, const b4_cuCollidable_t* collidables,
+							const b4_cuConvexPolyhedronData_t* convexShapes, int numConvexShapes,
+							const b4_cuFloat4* vertices, const b4_cuFloat4* uniqueEdges, const b4_cuGpuFace_t* faces,
+							const int* indices, const b4_cuGpuChildShape_t* gpuChildShapes,
+							const b4_cuSpeculative& speculative, b4_cuFloat4* gpuCompoundSepNormalsOut,
+							int* gpuHasCompoundSepNormalsOut, struct b4_cuContact4Data* contactsOut, int* nContactsOut,
+							int contactCapacity);
 #endif
 
 }  // namespace b4_cuda

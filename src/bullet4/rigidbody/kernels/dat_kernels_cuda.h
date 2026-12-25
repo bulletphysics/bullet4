@@ -72,6 +72,7 @@ struct BodyBuffers
 //	The int64s a body's least-squares sums take (lsSums): the position system (a 4 x 4 upper triangle, 4 right-hand
 //	sides), the velocity system (as many), the largest excess and velocity into a plane, padding.
 constexpr int kLsSums = 32;
+constexpr int kLsMaxExcessOffset = 28;
 
 //	Per manifold: its pair (bodies, both hulls' runs; body -1: none), normal, start overlap, A's share of an excess.
 struct PairBuffers
