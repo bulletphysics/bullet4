@@ -5,22 +5,37 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-  <title>Bullet 4 Example Browser (WebAssembly)</title>
-  <meta name="description" content="Bullet 4 + Metamorphysics interactive physics and robotics RL policy browser running natively in WebAssembly + WebGL2 + Dear ImGui.">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>Metamorphysics · Bullet 4 Example Browser</title>
+  <meta name="description" content="Metamorphysics + Bullet 4 interactive physics and robotics RL policy browser running natively in WebAssembly + WebGL2 + Dear ImGui.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Metamorphysics">
-  <meta property="og:title" content="Bullet 4 Example Browser">
+  <meta property="og:title" content="Metamorphysics · Bullet 4 Example Browser">
   <meta property="og:description" content="Interactive Bullet 4 physics, deformables, connected gears, and pre-trained robotics RL policies (Wuji Hand 2, NVIDIA Dex, DeepMimic, CartPole) in WebAssembly.">
   <meta property="og:url" content="https://metamorphysics.ai/browser/">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='18' fill='%231b2638'/><text x='50' y='68' text-anchor='middle' font-family='system-ui,sans-serif' font-weight='700' font-size='54' fill='%2372b4ff'>B4</text></svg>">
   <style>
+    :root {
+      --t: env(safe-area-inset-top, 0px);
+      --r: env(safe-area-inset-right, 0px);
+      --b: env(safe-area-inset-bottom, 0px);
+      --l: env(safe-area-inset-left, 0px);
+      --glass: rgba(15, 18, 25, 0.62);
+      --glass-hi: rgba(15, 18, 25, 0.86);
+      --border: rgba(255, 255, 255, 0.14);
+      --text: #e6e9ef;
+    }
     html, body {
       margin: 0;
       padding: 0;
       width: 100%;
       height: 100%;
+      height: 100dvh;
       overflow: hidden;
       overscroll-behavior: none;
+      position: fixed;
+      inset: 0;
       background: #14171f;
       font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
     }
@@ -28,12 +43,17 @@
       display: block;
       width: 100vw;
       height: 100vh;
+      height: 100dvh;
       touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
       outline: none;
     }
     #loading {
       position: fixed;
       inset: 0;
+      z-index: 30;
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -50,34 +70,143 @@
       color: #8898b0;
       font-size: 13px;
     }
+
+    /* Mobile / narrow-viewport overlay (inspired by pybullet.org/metamorphysics):
+       hamburger + title pill top-left, 44x44 prev/next arrows on left/right edges,
+       auto-hidden when drawer opens and auto-faded after idle. */
+    #mob-pill, .scene-nav {
+      display: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      transition: opacity 0.35s ease;
+    }
+    body.mobile-ui:not(.drawer-open) #mob-pill {
+      display: flex;
+      position: fixed;
+      top: calc(10px + var(--t));
+      left: calc(10px + var(--l));
+      right: calc(10px + var(--r));
+      align-items: center;
+      gap: 10px;
+      z-index: 12;
+      pointer-events: none;
+    }
+    #mob-toggle {
+      pointer-events: auto;
+      flex: none;
+      width: 44px;
+      height: 44px;
+      padding: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      border-radius: 50%;
+      color: var(--text);
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+    }
+    #mob-toggle:active, .scene-nav:active { background: var(--glass-hi); }
+    #mob-toggle svg, .scene-nav svg { width: 20px; height: 20px; }
+    #mob-title {
+      color: var(--text);
+      font: 600 13px/1.2 system-ui, -apple-system, sans-serif;
+      padding: 7px 12px;
+      border-radius: 18px;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: calc(100vw - 84px);
+    }
+    #mob-title .brand { font-weight: 700; color: #7ec2ff; }
+    #mob-title #mob-sample { font-weight: 500; color: #eef2f8; }
+    body.mobile-ui:not(.drawer-open) .scene-nav {
+      display: flex;
+      position: fixed;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 44px;
+      height: 44px;
+      padding: 0;
+      z-index: 12;
+      align-items: center;
+      justify-content: center;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      border-radius: 50%;
+      color: var(--text);
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+    }
+    .scene-nav.prev { left: calc(8px + var(--l)); }
+    .scene-nav.next { right: calc(8px + var(--r)); }
+    body.mobile-ui.idle #mob-pill,
+    body.mobile-ui.idle .scene-nav {
+      opacity: 0;
+      pointer-events: none;
+    }
+    body.mobile-ui.idle #mob-toggle { pointer-events: none; }
   </style>
 </head>
 <body>
   <div id="loading">
-    <div id="load-title">Loading Bullet 4 Example Browser (WebAssembly + WebGL2 + Dear ImGui)...</div>
+    <div id="load-title">Loading Metamorphysics · Bullet 4 Example Browser...</div>
     <small id="load-status">Initializing runtime...</small>
   </div>
   <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+  <div id="mob-pill">
+    <button id="mob-toggle" type="button" aria-label="Open menu" title="Examples & Controls">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
+    </button>
+    <div id="mob-title"><span class="brand">Metamorphysics</span><span id="mob-sample"></span></div>
+  </div>
+  <button class="scene-nav prev" id="mob-prev" type="button" aria-label="Previous example" title="Previous example">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.5 4l-6 6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+  </button>
+  <button class="scene-nav next" id="mob-next" type="button" aria-label="Next example" title="Next example">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7.5 4l6 6-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+  </button>
   <script>
     (function() {
       var q = new URLSearchParams(window.location.search);
+      var mobileQuery = window.matchMedia('(max-width: 900px), (pointer: coarse) and (max-width: 1024px)');
+      var forceMobile = q.has('mobile') && q.get('mobile') !== '0';
+      var forceDesktop = q.get('mobile') === '0' || q.has('desktop');
+      var isMobile = !forceDesktop && (forceMobile || mobileQuery.matches);
       var args = [];
       if (q.get('sample')) { args.push('--sample', q.get('sample')); }
       if (q.get('fontScale')) { args.push('--font-scale', q.get('fontScale')); }
+      else if (isMobile) { args.push('--font-scale', '1.25'); }
       if (q.has('no-ui')) { args.push('--no-ui'); }
       if (q.has('offline')) { args.push('--offline'); }
+      if (isMobile) { args.push('--mobile'); }
+
+      var canvas = document.getElementById('canvas');
       var statusEl = document.getElementById('load-status');
       var loadEl = document.getElementById('loading');
+      var sampleEl = document.getElementById('mob-sample');
       var ver = document.documentElement.getAttribute('data-ver') || '';
+      var ready = false;
+
       window.Module = {
-        canvas: document.getElementById('canvas'),
+        canvas: canvas,
         arguments: args,
         locateFile: function(f) { return ver ? (f + '?v=' + ver) : f; },
         setStatus: function(text) {
           if (statusEl && text) statusEl.textContent = text;
         },
         onRuntimeInitialized: function() {
+          ready = true;
           if (loadEl) loadEl.style.display = 'none';
+          syncMobileState();
         },
         onAbort: function(what) {
           if (loadEl) loadEl.style.display = 'flex';
@@ -86,6 +215,190 @@
         print: function(t) { console.log(t); },
         printErr: function(t) { console.error(t); }
       };
+
+      // Mobile HUD synchronization + 3s idle auto-fade
+      var idleTimer = 0;
+      function wakeHud() {
+        document.body.classList.remove('idle');
+        clearTimeout(idleTimer);
+        if (!document.body.classList.contains('drawer-open')) {
+          idleTimer = setTimeout(function() {
+            if (!document.body.classList.contains('drawer-open')) document.body.classList.add('idle');
+          }, 3500);
+        }
+      }
+
+      function syncMobileState() {
+        var mobNow = !forceDesktop && (forceMobile || mobileQuery.matches || (ready && Module._b4_is_mobile && Module._b4_is_mobile() !== 0));
+        document.body.classList.toggle('mobile-ui', !!mobNow);
+        if (ready && Module._b4_is_drawer_open) {
+          var open = Module._b4_is_drawer_open() !== 0;
+          document.body.classList.toggle('drawer-open', open);
+          if (open) document.body.classList.remove('idle');
+        }
+        if (ready && Module._b4_current_sample_name && Module.UTF8ToString && sampleEl) {
+          var ptr = Module._b4_current_sample_name();
+          var name = ptr ? Module.UTF8ToString(ptr) : '';
+          sampleEl.textContent = name ? (' \u00b7 ' + name) : '';
+        }
+      }
+      setInterval(syncMobileState, 180);
+      window.addEventListener('resize', syncMobileState, { passive: true });
+
+      document.getElementById('mob-toggle').addEventListener('click', function(e) {
+        e.stopPropagation();
+        if (ready && Module._b4_toggle_drawer) {
+          Module._b4_toggle_drawer();
+          syncMobileState();
+        }
+        wakeHud();
+      });
+      document.getElementById('mob-prev').addEventListener('click', function(e) {
+        e.stopPropagation();
+        if (ready && Module._b4_prev_example) {
+          Module._b4_prev_example();
+          setTimeout(syncMobileState, 50);
+        }
+        wakeHud();
+      });
+      document.getElementById('mob-next').addEventListener('click', function(e) {
+        e.stopPropagation();
+        if (ready && Module._b4_next_example) {
+          Module._b4_next_example();
+          setTimeout(syncMobileState, 50);
+        }
+        wakeHud();
+      });
+      ['pointerdown', 'pointermove', 'touchstart', 'keydown'].forEach(function(ev) {
+        window.addEventListener(ev, wakeHud, { capture: true, passive: true });
+      });
+      wakeHud();
+
+      // Touch-to-mouse/wheel bridge for iOS/Android Safari:
+      // - 1 finger: orbit 3D view (or interact/scroll inside open drawer; tap outside drawer closes it)
+      // - 2 fingers: pinch-to-zoom + pan
+      var held = -1, spread = 0, touchStartX = 0, touchStartY = 0, lastTouchY = 0, inDrawer = false, scrolledDrawer = false;
+      function sendMouse(type, x, y, button) {
+        (type === 'mousedown' ? canvas : window).dispatchEvent(
+          new MouseEvent(type, { clientX: x, clientY: y, button: button, bubbles: true, cancelable: true })
+        );
+      }
+      function pointInDrawer(x, y) {
+        var w = window.innerWidth, h = window.innerHeight;
+        var portrait = w <= 640 || h > w;
+        if (portrait) {
+          var panelH = Math.max(260, Math.min(h - 72, h * 0.58));
+          return y >= (h - panelH);
+        }
+        var panelW = Math.min(380, w * 0.82);
+        return x <= (panelW + 10);
+      }
+      function midPt(t) { return [(t[0].clientX + t[1].clientX) * 0.5, (t[0].clientY + t[1].clientY) * 0.5]; }
+      function apart(t) { return Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY); }
+      function dropMouse() {
+        if (held >= 0) sendMouse('mouseup', touchStartX, lastTouchY, held);
+        held = -1;
+      }
+
+      canvas.addEventListener('touchstart', function(e) {
+        e.preventDefault();
+        wakeHud();
+        var t = e.touches;
+        dropMouse();
+        var drawerOpen = ready && Module._b4_is_drawer_open && Module._b4_is_drawer_open() !== 0 && document.body.classList.contains('mobile-ui');
+        if (t.length === 1) {
+          var x = t[0].clientX, y = t[0].clientY;
+          touchStartX = x; touchStartY = y; lastTouchY = y;
+          scrolledDrawer = false;
+          if (drawerOpen) {
+            if (!pointInDrawer(x, y)) {
+              if (Module._b4_set_drawer) Module._b4_set_drawer(0);
+              syncMobileState();
+              inDrawer = false;
+              return;
+            }
+            inDrawer = true;
+            sendMouse('mousemove', x, y, 0);
+            requestAnimationFrame(function() {
+              if (inDrawer && !scrolledDrawer) {
+                sendMouse('mousedown', x, y, 0);
+                held = 0;
+              }
+            });
+          } else {
+            inDrawer = false;
+            sendMouse('mousemove', x, y, 0);
+            sendMouse('mousedown', x, y, 0);
+            held = 0;
+          }
+        } else if (t.length >= 2) {
+          inDrawer = false;
+          spread = apart(t);
+          var m = midPt(t);
+          sendMouse('mousemove', m[0], m[1], 1);
+          sendMouse('mousedown', m[0], m[1], 1);
+          held = 1;
+        }
+      }, { passive: false });
+
+      canvas.addEventListener('touchmove', function(e) {
+        e.preventDefault();
+        var t = e.touches;
+        if (held === 1 && t.length >= 2) {
+          var m = midPt(t);
+          sendMouse('mousemove', m[0], m[1], 1);
+          var d = apart(t);
+          if (spread > 1 && Math.abs(d - spread) > 2) {
+            var delta = (spread - d) * 1.6;
+            spread = d;
+            canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: delta, deltaMode: 0, cancelable: true }));
+          }
+        } else if (t.length === 1) {
+          var x = t[0].clientX, y = t[0].clientY;
+          if (inDrawer) {
+            var dx = x - touchStartX, dy = y - touchStartY;
+            // Vertical drag inside drawer scrolls smoothly; horizontal drag moves sliders
+            if (!scrolledDrawer && Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+              scrolledDrawer = true;
+              dropMouse();
+            }
+            if (scrolledDrawer) {
+              var stepY = (lastTouchY - y) * 1.8;
+              canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: stepY, deltaMode: 0, cancelable: true }));
+            } else if (held >= 0) {
+              sendMouse('mousemove', x, y, held);
+            }
+            lastTouchY = y;
+          } else if (held >= 0) {
+            sendMouse('mousemove', x, y, held);
+            lastTouchY = y;
+          }
+        }
+      }, { passive: false });
+
+      function endTouch(e) {
+        e.preventDefault();
+        if (inDrawer && !scrolledDrawer) {
+          var x = touchStartX, y = lastTouchY;
+          setTimeout(function() {
+            if (held >= 0) { sendMouse('mouseup', x, y, held); held = -1; }
+            setTimeout(syncMobileState, 60);
+          }, 40);
+        } else {
+          dropMouse();
+        }
+        inDrawer = false;
+      }
+      canvas.addEventListener('touchend', endTouch, { passive: false });
+      canvas.addEventListener('touchcancel', endTouch, { passive: false });
+      document.addEventListener('gesturestart', function(e) { e.preventDefault(); });
+
+      // Recover WebGL context on iOS background/foreground switch
+      canvas.addEventListener('webglcontextlost', function() {
+        var again = function() { if (!document.hidden) location.reload(); };
+        document.addEventListener('visibilitychange', again);
+        again();
+      });
     })();
   </script>
   {{{ SCRIPT }}}

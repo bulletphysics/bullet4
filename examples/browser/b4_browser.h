@@ -15,7 +15,7 @@ namespace b4
 {
 struct BrowserOptions
 {
-	std::string title = "Bullet 4 Example Browser";
+	std::string title = "Metamorphysics - Bullet 4 Example Browser";
 	int width = 1600;
 	int height = 960;
 	std::string startSample;  // substring match, e.g. "Box Pile" or "NIST"
@@ -44,6 +44,7 @@ struct BrowserOptions
 	bool vsync = true;
 	int maxInstances = 128 * 1024;  // room for instances at startup (64 bytes each); grows when a scene needs more
 	bool showUI = true;
+	bool mobileLayout = false;  // single stacked hamburger drawer + edge prev/next nav (auto on narrow web viewports)
 	bool headless = false;
 	int steps = -1;  // >0 stops after N frames
 	int broadphase = -1;  // -1 = backend default (DBVH on CPU, LBVH on CUDA), 0 = SAP, 1 = LBVH, 2 = DBVH
@@ -145,6 +146,14 @@ public:
 	void restartExample();
 
 	int currentExampleIndex() const { return m_currentIndex; }
+	const char* currentExampleName() const
+	{
+		return (m_currentIndex >= 0 && m_currentIndex < int(m_entries.size())) ? m_entries[m_currentIndex].name.c_str()
+																			   : "";
+	}
+	bool isUiVisible() const { return m_showUI; }
+	void setUiVisible(bool show) { m_showUI = show; }
+	bool isMobileLayout() const;
 	ExampleContext& context() { return m_ctx; }
 	SolverSettings& solverSettings() { return m_solver; }
 	ParamList& params() { return m_params; }
@@ -164,6 +173,10 @@ private:
 	void drawMainMenuBar(float& menuBarH);
 	void drawLeftDockedPanel(float topY);
 	void drawRightDockedPanel(float topY);
+	void drawExampleTreeContent(bool closeOnSelect);
+	void drawSolverControlsContent();
+	void drawInspectorContent(bool compact);
+	void drawMobileDrawer();
 	void drawMinimalHud();
 	void applyStudioTheme();
 	void applySkyPreset();
@@ -185,6 +198,7 @@ private:
 	bool m_paused = false;
 	int m_singleSteps = 0;
 	bool m_showUI = true;
+	bool m_mobileLayout = false;
 	bool m_showLeftPanel = true;
 	bool m_showRightPanel = true;
 	float m_leftPanelWidth = 310.f;

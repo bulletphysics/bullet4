@@ -201,7 +201,8 @@ bool ExampleBrowser::init(const BrowserOptions& opts)
 {
 	if (m_initialized) return true;
 	m_opts = opts;
-	m_showUI = opts.showUI;
+	m_mobileLayout = opts.mobileLayout;
+	m_showUI = m_mobileLayout ? false : opts.showUI;
 	m_fontScale = std::clamp(opts.fontScale, 0.5f, 4.0f);
 	const float initPanelScale = std::clamp(m_fontScale / 1.45f, 0.75f, 1.35f);
 	m_leftPanelWidth = 310.f * initPanelScale;
@@ -226,6 +227,11 @@ bool ExampleBrowser::init(const BrowserOptions& opts)
 	{
 		std::fprintf(stderr, "b4::ExampleBrowser: failed to initialize host\n");
 		return false;
+	}
+	if (m_mobileLayout)
+	{
+		m_flyUserOverride = true;
+		m_host->setMouseLook(false);  // 1-finger drag orbits smoothly on touch screens
 	}
 
 	m_ctx.scene = &m_host->scene();
@@ -1400,15 +1406,23 @@ void ExampleBrowser::drawMainMenuBar(float& menuBarH)
 		ImGui::EndMenu();
 	}
 
-	// Right-aligned live scene + telemetry strip + quick VSync & panel toggles inside the Studio top bar
+	// Right-aligned live brand + scene + telemetry strip + quick VSync & panel toggles inside the Studio top bar
 	const float fps = m_avgFrameMs > 0.f ? 1000.f / m_avgFrameMs : 0.f;
 	const char* exName = (m_currentIndex >= 0 && m_currentIndex < int(m_entries.size()))
 							 ? m_entries[m_currentIndex].name.c_str()
 							 : "";
-	char badge[160];
-	std::snprintf(badge, sizeof(badge), "%s  |  %.0f FPS  |  sim %.2f ms  |  t=%.2fs", exName, fps, m_ctx.lastStepMs,
+	const char* brandLabel = "Metamorphysics";
+	char titlePart[128];
+	if (exName[0])
+		std::snprintf(titlePart, sizeof(titlePart), " | %s", exName);
+	else
+		titlePart[0] = '\0';
+	char statsPart[96];
+	std::snprintf(statsPart, sizeof(statsPart), "  |  %.0f FPS  |  sim %.2f ms  |  t=%.2fs", fps, m_ctx.lastStepMs,
 				  m_ctx.simTime);
-	const float badgeW = ImGui::CalcTextSize(badge).x;
+	const float brandW = ImGui::CalcTextSize(brandLabel).x;
+	const float titleW = ImGui::CalcTextSize(titlePart).x;
+	const float statsW = ImGui::CalcTextSize(statsPart).x;
 #ifndef __EMSCRIPTEN__
 	const bool vsTop = m_host->vsync();
 	const char* vsLabel = vsTop ? "VSync: ON##top" : "VSync: OFF##top";
@@ -1430,12 +1444,35 @@ void ExampleBrowser::drawMainMenuBar(float& menuBarH)
 	const float replayW = showReplayBtn ? (ImGui::CalcTextSize("Stop Rep").x + 22.f) : 0.f;
 	const float btnsW = recW + replayW + flyW + vsW + ImGui::CalcTextSize("L").x + ImGui::CalcTextSize("R").x +
 						ImGui::CalcTextSize("Hide").x + 70.f;
-	const float totalRightW = badgeW + btnsW + 18.f;
+	const float fullBadgeW = brandW + titleW + statsW;
+	const float compactBadgeW = brandW + titleW;
 	const float avail = ImGui::GetContentRegionAvail().x;
-	if (avail > totalRightW)
+	const ImVec4 brandAccent = (m_theme == 1) ? ImVec4(0.12f, 0.38f, 0.78f, 1.f) : ImVec4(0.52f, 0.80f, 1.00f, 1.f);
+	if (avail > fullBadgeW + btnsW + 18.f)
 	{
-		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - totalRightW);
-		ImGui::TextDisabled("%s", badge);
+		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - (fullBadgeW + btnsW + 18.f));
+		ImGui::TextColored(brandAccent, "%s", brandLabel);
+		ImGui::SameLine(0.f, 0.f);
+		if (titlePart[0])
+		{
+			ImGui::TextUnformatted(titlePart);
+			ImGui::SameLine(0.f, 0.f);
+		}
+		ImGui::TextDisabled("%s", statsPart);
+		ImGui::SameLine(0.f, 10.f);
+	}
+	else if (avail > compactBadgeW + btnsW + 18.f)
+	{
+		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - (compactBadgeW + btnsW + 18.f));
+		ImGui::TextColored(brandAccent, "%s", brandLabel);
+		ImGui::SameLine(0.f, 0.f);
+		if (titlePart[0]) ImGui::TextUnformatted(titlePart);
+		ImGui::SameLine(0.f, 10.f);
+	}
+	else if (avail > brandW + btnsW + 18.f)
+	{
+		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - (brandW + btnsW + 18.f));
+		ImGui::TextColored(brandAccent, "%s", brandLabel);
 		ImGui::SameLine(0.f, 10.f);
 	}
 	else if (avail > btnsW)
@@ -1523,6 +1560,103 @@ void ExampleBrowser::drawMainMenuBar(float& menuBarH)
 	ImGui::EndMainMenuBar();
 }
 
+void ExampleBrowser::drawExampleTreeContent(bool closeOnSelect)
+{
+	// Build a hierarchical folder tree by splitting category on '/' while preserving registration order.
+	struct TreeNode
+	{
+		std::string name;
+		std::vector<std::string> childOrder;
+		std::map<std::string, TreeNode> children;
+		std::vector<int> items;
+	};
+	TreeNode root;
+	const std::string filter(m_searchBuf);
+	for (int i = 0; i < int(m_entries.size()); ++i)
+	{
+		const auto& e = m_entries[i];
+		if (!filter.empty() && !containsCaseInsensitive(e.category + " " + e.name + " " + e.description, filter))
+			continue;
+		TreeNode* node = &root;
+		size_t start = 0;
+		while (start < e.category.size())
+		{
+			const size_t slash = e.category.find('/', start);
+			std::string part =
+				(slash == std::string::npos) ? e.category.substr(start) : e.category.substr(start, slash - start);
+			while (!part.empty() && part.front() == ' ') part.erase(part.begin());
+			while (!part.empty() && part.back() == ' ') part.pop_back();
+			if (!part.empty())
+			{
+				if (node->children.find(part) == node->children.end())
+				{
+					node->childOrder.push_back(part);
+					node->children[part].name = part;
+				}
+				node = &node->children[part];
+			}
+			if (slash == std::string::npos) break;
+			start = slash + 1;
+		}
+		node->items.push_back(i);
+	}
+
+	std::function<void(const TreeNode&, int)> drawNode = [&](const TreeNode& node, int depth) {
+		for (const auto& cname : node.childOrder)
+		{
+			const TreeNode& child = node.children.at(cname);
+			if (!filter.empty()) ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+			ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanAvailWidth;
+			if (depth == 0 || !filter.empty()) flags |= ImGuiTreeNodeFlags_DefaultOpen;
+			const bool open = ImGui::TreeNodeEx(child.name.c_str(), flags);
+			if (open)
+			{
+				drawNode(child, depth + 1);
+				ImGui::TreePop();
+			}
+		}
+		for (int idx : node.items)
+		{
+			const bool selected = (idx == m_currentIndex);
+			if (ImGui::Selectable(m_entries[idx].name.c_str(), selected))
+			{
+				selectExample(idx);
+				if (closeOnSelect) m_showUI = false;
+			}
+			if (!m_entries[idx].description.empty()) drawTooltip(m_entries[idx].description);
+		}
+	};
+	drawNode(root, 0);
+}
+
+void ExampleBrowser::drawSolverControlsContent()
+{
+	ImGui::PushItemWidth(-ImGui::GetFontSize() * 6.5f);
+	ImGui::SliderInt("Substeps", &m_solver.substeps, 1, 16);
+	ImGui::SliderInt("Push iters", &m_solver.pushIterations, 1, 8);
+	ImGui::SliderInt("Relax iters", &m_solver.relaxIterations, 0, 8);
+#if defined(__EMSCRIPTEN__)
+	const char* bps[] = {"SAP", "DBVH (CPU)"};
+	int bpIdx = (m_solver.broadphase == 0) ? 0 : 1;
+	if (ImGui::Combo("Broadphase", &bpIdx, bps, 2))
+	{
+		m_solver.broadphase = (bpIdx == 0) ? 0 : 2;
+		restartExample();
+	}
+#elif defined(B4_CPU)
+	const char* bps[] = {"SAP", "LBVH", "DBVH (CPU)"};
+	if (ImGui::Combo("Broadphase", &m_solver.broadphase, bps, 3)) restartExample();
+#else
+	const char* bps[] = {"SAP", "LBVH"};
+	if (ImGui::Combo("Broadphase", &m_solver.broadphase, bps, 2)) restartExample();
+#endif
+	ImGui::Checkbox("Nesterov", &m_solver.nesterov);
+	ImGui::SameLine();
+	ImGui::TextDisabled("| %.2gx", m_solver.timeScale);
+	ImGui::SliderFloat("Gravity", &m_solver.gravity, 0.f, 25.f, "%.2f");
+	ImGui::PopItemWidth();
+}
+
 void ExampleBrowser::drawLeftDockedPanel(float topY)
 {
 	const ImVec2 disp = ImGui::GetIO().DisplaySize;
@@ -1572,98 +1706,13 @@ void ExampleBrowser::drawLeftDockedPanel(float topY)
 	ImGui::InputTextWithHint("##search", "Filter examples... (Ctrl+O)", m_searchBuf, sizeof(m_searchBuf));
 	ImGui::Separator();
 
-	// Build a hierarchical folder tree by splitting category on '/' while preserving registration order.
-	struct TreeNode
-	{
-		std::string name;
-		std::vector<std::string> childOrder;
-		std::map<std::string, TreeNode> children;
-		std::vector<int> items;
-	};
-	TreeNode root;
-	const std::string filter(m_searchBuf);
-	for (int i = 0; i < int(m_entries.size()); ++i)
-	{
-		const auto& e = m_entries[i];
-		if (!filter.empty() && !containsCaseInsensitive(e.category + " " + e.name + " " + e.description, filter))
-			continue;
-		TreeNode* node = &root;
-		size_t start = 0;
-		while (start < e.category.size())
-		{
-			const size_t slash = e.category.find('/', start);
-			std::string part = (slash == std::string::npos) ? e.category.substr(start) : e.category.substr(start, slash - start);
-			while (!part.empty() && part.front() == ' ') part.erase(part.begin());
-			while (!part.empty() && part.back() == ' ') part.pop_back();
-			if (!part.empty())
-			{
-				if (node->children.find(part) == node->children.end())
-				{
-					node->childOrder.push_back(part);
-					node->children[part].name = part;
-				}
-				node = &node->children[part];
-			}
-			if (slash == std::string::npos) break;
-			start = slash + 1;
-		}
-		node->items.push_back(i);
-	}
-
 	const float solverReserve = ImGui::GetFrameHeightWithSpacing() * 8.2f;
 	ImGui::BeginChild("##example_list", ImVec2(0.f, -solverReserve), false);
-	std::function<void(const TreeNode&, int)> drawNode = [&](const TreeNode& node, int depth) {
-		for (const auto& cname : node.childOrder)
-		{
-			const TreeNode& child = node.children.at(cname);
-			if (!filter.empty()) ImGui::SetNextItemOpen(true, ImGuiCond_Always);
-			ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanAvailWidth;
-			if (depth == 0 || !filter.empty()) flags |= ImGuiTreeNodeFlags_DefaultOpen;
-			const bool open = ImGui::TreeNodeEx(child.name.c_str(), flags);
-			if (open)
-			{
-				drawNode(child, depth + 1);
-				ImGui::TreePop();
-			}
-		}
-		for (int idx : node.items)
-		{
-			const bool selected = (idx == m_currentIndex);
-			if (ImGui::Selectable(m_entries[idx].name.c_str(), selected)) selectExample(idx);
-			if (!m_entries[idx].description.empty()) drawTooltip(m_entries[idx].description);
-		}
-	};
-	drawNode(root, 0);
+	drawExampleTreeContent(false);
 	ImGui::EndChild();
 
 	ImGui::Separator();
-	if (ImGui::CollapsingHeader("Physics & Solver", ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		ImGui::PushItemWidth(-ImGui::GetFontSize() * 6.5f);
-		ImGui::SliderInt("Substeps", &m_solver.substeps, 1, 16);
-		ImGui::SliderInt("Push iters", &m_solver.pushIterations, 1, 8);
-		ImGui::SliderInt("Relax iters", &m_solver.relaxIterations, 0, 8);
-#if defined(__EMSCRIPTEN__)
-		const char* bps[] = {"SAP", "DBVH (CPU)"};
-		int bpIdx = (m_solver.broadphase == 0) ? 0 : 1;
-		if (ImGui::Combo("Broadphase", &bpIdx, bps, 2))
-		{
-			m_solver.broadphase = (bpIdx == 0) ? 0 : 2;
-			restartExample();
-		}
-#elif defined(B4_CPU)
-		const char* bps[] = {"SAP", "LBVH", "DBVH (CPU)"};
-		if (ImGui::Combo("Broadphase", &m_solver.broadphase, bps, 3)) restartExample();
-#else
-		const char* bps[] = {"SAP", "LBVH"};
-		if (ImGui::Combo("Broadphase", &m_solver.broadphase, bps, 2)) restartExample();
-#endif
-		ImGui::Checkbox("Nesterov", &m_solver.nesterov);
-		ImGui::SameLine();
-		ImGui::TextDisabled("| %.2gx", m_solver.timeScale);
-		ImGui::SliderFloat("Gravity", &m_solver.gravity, 0.f, 25.f, "%.2f");
-		ImGui::PopItemWidth();
-	}
+	if (ImGui::CollapsingHeader("Physics & Solver", ImGuiTreeNodeFlags_DefaultOpen)) drawSolverControlsContent();
 
 	ImGui::End();
 
@@ -1686,27 +1735,13 @@ void ExampleBrowser::drawLeftDockedPanel(float topY)
 	ImGui::PopStyleVar();
 }
 
-void ExampleBrowser::drawRightDockedPanel(float topY)
+void ExampleBrowser::drawInspectorContent(bool compact)
 {
-	const ImVec2 disp = ImGui::GetIO().DisplaySize;
-	const float panelH = std::max(160.f, disp.y - topY);
-	m_rightPanelWidth = std::clamp(m_rightPanelWidth, 250.f, std::max(300.f, disp.x * 0.44f));
-
-	ImGui::SetNextWindowPos(ImVec2(disp.x - m_rightPanelWidth, topY), ImGuiCond_Always);
-	ImGui::SetNextWindowSize(ImVec2(m_rightPanelWidth, panelH), ImGuiCond_Always);
-
-	const ImGuiWindowFlags flags = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
-								   ImGuiWindowFlags_NoTitleBar;
-	if (!ImGui::Begin("##b4_right_dock", nullptr, flags))
-	{
-		ImGui::End();
-		return;
-	}
-
 	// Telemetry header + always-visible VSync toggle + sparkline
 	const float fps = m_avgFrameMs > 0.f ? 1000.f / m_avgFrameMs : 0.f;
 	ImGui::Text("%.1f FPS (%.2f ms)  |  sim %.2f ms", fps, m_avgFrameMs, m_ctx.lastStepMs);
 #ifndef __EMSCRIPTEN__
+	if (!compact)
 	{
 		bool vs = m_host->vsync();
 		const float cbW = ImGui::CalcTextSize("VSync").x + ImGui::GetFrameHeight() + 10.f;
@@ -1739,7 +1774,7 @@ void ExampleBrowser::drawRightDockedPanel(float topY)
 	for (float v : m_stepMs) maxMs = std::max(maxMs, v * 1.35f);
 	char overlay[48];
 	std::snprintf(overlay, sizeof(overlay), "step %.2f ms", m_ctx.lastStepMs);
-	ImGui::PlotLines("##step_hist", m_stepMs, 180, m_histIdx, overlay, 0.f, maxMs, ImVec2(-1.f, 46.f));
+	ImGui::PlotLines("##step_hist", m_stepMs, 180, m_histIdx, overlay, 0.f, maxMs, ImVec2(-1.f, compact ? 34.f : 46.f));
 
 	ImGui::Spacing();
 
@@ -1752,7 +1787,7 @@ void ExampleBrowser::drawRightDockedPanel(float topY)
 			ImGui::Spacing();
 		}
 
-		ImGui::PushItemWidth(-ImGui::GetFontSize() * 9.0f);
+		ImGui::PushItemWidth(-ImGui::GetFontSize() * (compact ? 7.5f : 9.0f));
 		bool needRestart = false;
 		for (auto& p : m_params.items())
 		{
@@ -1870,7 +1905,7 @@ void ExampleBrowser::drawRightDockedPanel(float topY)
 
 	// 2. Renderer & View section
 	const ImGuiTreeNodeFlags renderFlags =
-		(m_host->supportsPathTracer() && m_host->pathTracerEnabled()) ? ImGuiTreeNodeFlags_DefaultOpen : 0;
+		(!compact && m_host->supportsPathTracer() && m_host->pathTracerEnabled()) ? ImGuiTreeNodeFlags_DefaultOpen : 0;
 	if (ImGui::CollapsingHeader("Renderer & View", renderFlags))
 	{
 		ImGui::PushItemWidth(-ImGui::GetFontSize() * 7.5f);
@@ -1897,6 +1932,15 @@ void ExampleBrowser::drawRightDockedPanel(float topY)
 		ImGui::Checkbox("Grid", &m_solver.showGrid);
 		ImGui::SameLine();
 		ImGui::Checkbox("Debug lines", &m_solver.showDebugLines);
+		if (compact)
+		{
+			bool fly = m_host->mouseLook();
+			if (ImGui::Checkbox("Fly camera (uncheck for Orbit)", &fly))
+			{
+				m_flyUserOverride = true;
+				m_host->setMouseLook(fly);
+			}
+		}
 #ifndef __EMSCRIPTEN__
 		bool vs = m_host->vsync();
 		ImGui::SameLine();
@@ -1944,19 +1988,48 @@ void ExampleBrowser::drawRightDockedPanel(float topY)
 	// 4. Help section (collapsed by default)
 	if (ImGui::CollapsingHeader("Controls & Help"))
 	{
-		ImGui::BulletText("Left-drag: Mouse Look (Fly) / Orbit | Middle: Pan");
-		ImGui::BulletText("WASD + Q/E: Inertial Fly (Shift boost) | F: Fly/Orbit");
-		ImGui::BulletText("Scroll: Zoom  |  Right-drag: Grab body");
-		ImGui::BulletText("Space / . / R: Pause / Step / Reset");
-		ImGui::BulletText("[ / ] / P / T: Prev/Next / Path Tracer / Auto Upscale");
-		ImGui::BulletText("Tab / L / I / M / G / V: Hide / Left / Right / Theme / Grid / VSync");
-		ImGui::BulletText("+ / - / 0 / 1-4: UI Scale (1x..4x)");
+		if (compact)
+		{
+			ImGui::BulletText("1-finger drag: Orbit camera");
+			ImGui::BulletText("2-finger pinch / drag: Zoom & Pan");
+			ImGui::BulletText("Tap outside panel: Hide menu");
+		}
+		else
+		{
+			ImGui::BulletText("Left-drag: Mouse Look (Fly) / Orbit | Middle: Pan");
+			ImGui::BulletText("WASD + Q/E: Inertial Fly (Shift boost) | F: Fly/Orbit");
+			ImGui::BulletText("Scroll: Zoom  |  Right-drag: Grab body");
+			ImGui::BulletText("Space / . / R: Pause / Step / Reset");
+			ImGui::BulletText("[ / ] / P / T: Prev/Next / Path Tracer / Auto Upscale");
+			ImGui::BulletText("Tab / L / I / M / G / V: Hide / Left / Right / Theme / Grid / VSync");
+			ImGui::BulletText("+ / - / 0 / 1-4: UI Scale (1x..4x)");
+		}
 		if (m_example && m_example->helpText() && m_example->helpText()[0])
 		{
 			ImGui::Separator();
 			ImGui::TextWrapped("%s", m_example->helpText());
 		}
 	}
+}
+
+void ExampleBrowser::drawRightDockedPanel(float topY)
+{
+	const ImVec2 disp = ImGui::GetIO().DisplaySize;
+	const float panelH = std::max(160.f, disp.y - topY);
+	m_rightPanelWidth = std::clamp(m_rightPanelWidth, 250.f, std::max(300.f, disp.x * 0.44f));
+
+	ImGui::SetNextWindowPos(ImVec2(disp.x - m_rightPanelWidth, topY), ImGuiCond_Always);
+	ImGui::SetNextWindowSize(ImVec2(m_rightPanelWidth, panelH), ImGuiCond_Always);
+
+	const ImGuiWindowFlags flags = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+								   ImGuiWindowFlags_NoTitleBar;
+	if (!ImGui::Begin("##b4_right_dock", nullptr, flags))
+	{
+		ImGui::End();
+		return;
+	}
+
+	drawInspectorContent(false);
 
 	ImGui::End();
 
@@ -2008,6 +2081,8 @@ void ExampleBrowser::drawMinimalHud()
 		if (m_fullView)  // (no more: it would cover what the game writes)
 		{
 			ImGui::SameLine(0.f, 8.f);
+			ImGui::TextColored(ImVec4(0.54f, 0.82f, 1.0f, 1.0f), "Metamorphysics");
+			ImGui::SameLine(0.f, 6.f);
 			ImGui::Text("%.0f FPS", m_avgFrameMs > 0.f ? 1000.f / m_avgFrameMs : 0.f);
 			ImGui::End();
 			ImGui::PopStyleColor(5);
@@ -2048,21 +2123,144 @@ void ExampleBrowser::drawMinimalHud()
 		const char* name = (m_currentIndex >= 0 && m_currentIndex < int(m_entries.size()))
 							   ? m_entries[m_currentIndex].name.c_str()
 							   : "";
-		ImGui::Text("%s  %.0f FPS", name, m_avgFrameMs > 0.f ? 1000.f / m_avgFrameMs : 0.f);
+		ImGui::TextColored(ImVec4(0.54f, 0.82f, 1.0f, 1.0f), "Metamorphysics");
+		if (name[0])
+		{
+			ImGui::SameLine(0.f, 0.f);
+			ImGui::Text(" | %s", name);
+		}
+		ImGui::SameLine(0.f, 8.f);
+		ImGui::TextColored(ImVec4(0.68f, 0.72f, 0.78f, 1.0f), "%.0f FPS",
+						   m_avgFrameMs > 0.f ? 1000.f / m_avgFrameMs : 0.f);
 	}
 	ImGui::End();
 	ImGui::PopStyleColor(5);
 	ImGui::PopStyleVar(3);
 }
 
+bool ExampleBrowser::isMobileLayout() const
+{
+	if (m_mobileLayout) return true;
+#ifdef __EMSCRIPTEN__
+	const ImVec2 disp = ImGui::GetIO().DisplaySize;
+	return disp.x > 0.f && disp.x < 900.f;
+#else
+	return false;
+#endif
+}
+
+void ExampleBrowser::drawMobileDrawer()
+{
+	// Single stacked mobile pane (inspired by pybullet.org/metamorphysics):
+	// Portrait phones -> bottom sheet (58% height, top 42% stays open for the 3D scene).
+	// Landscape phones / narrow viewports -> single left drawer (<= 380 px wide).
+	const ImVec2 disp = ImGui::GetIO().DisplaySize;
+	const bool portrait = disp.x <= 640.f || disp.y > disp.x;
+	const float pad = portrait ? 0.f : 10.f;
+	const float panelW = portrait ? disp.x : std::min(380.f, disp.x * 0.82f);
+	const float panelH = portrait ? std::clamp(disp.y * 0.58f, 260.f, disp.y - 72.f) : std::max(200.f, disp.y - 2.f * pad);
+	const ImVec2 pos = portrait ? ImVec2(0.f, disp.y - panelH) : ImVec2(pad, pad);
+
+	ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
+	ImGui::SetNextWindowSize(ImVec2(panelW, panelH), ImGuiCond_Always);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, portrait ? 16.f : 12.f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.f, 10.f));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.f, 7.f));
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.f, 7.f));
+	ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 22.f);
+	ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 12.f);
+
+	const ImGuiWindowFlags flags = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+								   ImGuiWindowFlags_NoTitleBar;
+	if (ImGui::Begin("##b4_mobile_drawer", nullptr, flags))
+	{
+		// Grabber bar on portrait bottom sheet
+		if (portrait)
+		{
+			const float gx = (ImGui::GetWindowWidth() - 42.f) * 0.5f;
+			const ImVec2 p0 = ImGui::GetWindowPos();
+			ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p0.x + gx, p0.y + 6.f),
+													  ImVec2(p0.x + gx + 42.f, p0.y + 10.f),
+													  IM_COL32(255, 255, 255, 96), 2.5f);
+			ImGui::Dummy(ImVec2(0.f, 6.f));
+		}
+
+		// Header: Metamorphysics + current sample name + large Close button
+		const char* title = currentExampleName();
+		const float closeW = 36.f;
+		const ImVec4 brandAccent = (m_theme == 1) ? ImVec4(0.12f, 0.38f, 0.78f, 1.f) : ImVec4(0.54f, 0.82f, 1.0f, 1.f);
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextColored(brandAccent, "Metamorphysics");
+		if (title[0])
+		{
+			ImGui::SameLine(0.f, 0.f);
+			ImGui::Text(" | %s", title);
+		}
+		ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8.f, ImGui::GetWindowContentRegionMax().x - closeW));
+		if (ImGui::Button("X##mob_close", ImVec2(closeW, 0.f))) m_showUI = false;
+
+		// Touch-friendly 4-button transport strip
+		const float btnW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 3.f) / 4.f;
+		if (ImGui::Button("Prev", ImVec2(btnW, 0.f))) prevExample();
+		ImGui::SameLine();
+		if (ImGui::Button("Next", ImVec2(btnW, 0.f))) nextExample();
+		ImGui::SameLine();
+		if (ImGui::Button(m_paused ? "Play" : "Pause", ImVec2(btnW, 0.f))) m_paused = !m_paused;
+		ImGui::SameLine();
+		if (ImGui::Button("Reset", ImVec2(btnW, 0.f))) restartExample();
+
+		ImGui::Separator();
+
+		// Stacked Left + Right panels inside one smooth scrollable body
+		if (ImGui::CollapsingHeader("Examples", ImGuiTreeNodeFlags_DefaultOpen))
+		{
+			ImGui::SetNextItemWidth(-1.f);
+			ImGui::InputTextWithHint("##mob_search", "Filter examples...", m_searchBuf, sizeof(m_searchBuf));
+			ImGui::Spacing();
+			drawExampleTreeContent(true);
+		}
+
+		ImGui::Spacing();
+		drawInspectorContent(true);
+
+		ImGui::Spacing();
+		if (ImGui::CollapsingHeader("Physics & Solver")) drawSolverControlsContent();
+
+		ImGui::Dummy(ImVec2(0.f, 14.f));
+	}
+	ImGui::End();
+	ImGui::PopStyleVar(6);
+}
+
 void ExampleBrowser::drawBrowserUi()
 {
-	// Responsive auto-collapse on narrow/portrait viewports (e.g. mobile / iPhone WASM) on first frame.
-	if (m_frameCount == 0 && ImGui::GetIO().DisplaySize.x > 0.f && ImGui::GetIO().DisplaySize.x < 900.f)
+	const bool mobile = isMobileLayout();
+	// Responsive auto-collapse on narrow/mobile viewports on first frame.
+	if (m_frameCount == 0 && mobile)
 	{
 		m_showUI = false;
+		if (!m_flyUserOverride && m_host)
+		{
+			m_flyUserOverride = true;
+			m_host->setMouseLook(false);  // orbit by default on touch screens
+		}
 	}
 	applyStudioTheme();
+	if (mobile)
+	{
+		m_menuBarHeight = 0.f;
+		if (m_showUI)
+		{
+			drawMobileDrawer();
+		}
+		else
+		{
+#ifndef __EMSCRIPTEN__
+			drawMinimalHud();
+#endif
+		}
+		return;
+	}
 	if (m_showUI)
 	{
 		float menuBarH = 0.f;

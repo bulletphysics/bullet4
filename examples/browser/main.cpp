@@ -3,6 +3,10 @@
 
 #include "b4_browser.h"
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -12,14 +16,53 @@ namespace b4
 void registerBuiltinExamples();
 }
 
+#ifdef __EMSCRIPTEN__
+namespace
+{
+b4::ExampleBrowser* g_webBrowser = nullptr;
+}  // namespace
+
+extern "C"
+{
+EMSCRIPTEN_KEEPALIVE void b4_prev_example()
+{
+	if (g_webBrowser) g_webBrowser->prevExample();
+}
+EMSCRIPTEN_KEEPALIVE void b4_next_example()
+{
+	if (g_webBrowser) g_webBrowser->nextExample();
+}
+EMSCRIPTEN_KEEPALIVE void b4_toggle_drawer()
+{
+	if (g_webBrowser) g_webBrowser->setUiVisible(!g_webBrowser->isUiVisible());
+}
+EMSCRIPTEN_KEEPALIVE void b4_set_drawer(int open)
+{
+	if (g_webBrowser) g_webBrowser->setUiVisible(open != 0);
+}
+EMSCRIPTEN_KEEPALIVE int b4_is_drawer_open()
+{
+	return (g_webBrowser && g_webBrowser->isUiVisible()) ? 1 : 0;
+}
+EMSCRIPTEN_KEEPALIVE int b4_is_mobile()
+{
+	return (g_webBrowser && g_webBrowser->isMobileLayout()) ? 1 : 0;
+}
+EMSCRIPTEN_KEEPALIVE const char* b4_current_sample_name()
+{
+	return g_webBrowser ? g_webBrowser->currentExampleName() : "";
+}
+}
+#endif
+
 int main(int argc, char** argv)
 {
 	b4::registerBuiltinExamples();
 #ifdef __EMSCRIPTEN__
 	// Keep ExampleBrowser alive after main() returns to the Emscripten rAF loop
 	// (under -fwasm-exceptions, stack unwinding destroys locals in main()).
-	static auto* g_browser = new b4::ExampleBrowser();
-	b4::ExampleBrowser& browser = *g_browser;
+	if (!g_webBrowser) g_webBrowser = new b4::ExampleBrowser();
+	b4::ExampleBrowser& browser = *g_webBrowser;
 #else
 	b4::ExampleBrowser browser;
 #endif
@@ -119,6 +162,8 @@ int main(int argc, char** argv)
 			opts.vsync = false;
 		else if (a == "--no-ui")
 			opts.showUI = false;
+		else if (a == "--mobile")
+			opts.mobileLayout = true;
 		else if (a == "--list")
 		{
 			for (size_t k = 0; k < browser.examples().size(); ++k)

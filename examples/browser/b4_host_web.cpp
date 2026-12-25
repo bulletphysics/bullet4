@@ -76,10 +76,10 @@ Mat4 makeLookAt(Vec3 eye, Vec3 target, Vec3 up)
 	return r;
 }
 
-Mat4 makePerspective(float fovYRad, float aspect, float zn, float zf)
+Mat4 makePerspectiveFromTanHalf(float tanHalfY, float aspect, float zn, float zf)
 {
 	Mat4 r;
-	const float f = 1.f / std::tan(fovYRad * 0.5f);
+	const float f = 1.f / std::max(tanHalfY, 1e-4f);
 	r.m[0] = f / std::max(aspect, 1e-4f);
 	r.m[5] = f;
 	r.m[10] = (zf + zn) / (zn - zf);
@@ -612,12 +612,21 @@ public:
 
 	Vec3 upVec() const { return upAxis == 2 ? Vec3(0, 0, 1) : Vec3(0, 1, 0); }
 
+	float effectiveTanHalf(float aspect) const
+	{
+		float th = std::tan(camFovDeg * 0.5f * kPi / 180.f);
+		// On portrait mobile screens (aspect < 1), widen vertical FOV so horizontal framing keeps full robots in view.
+		if (aspect < 1.f) th /= std::max(aspect, 0.56f);
+		return th;
+	}
+
 	void render(int fbW, int fbH, bool showGrid)
 	{
 		commitTransforms();
 		const Vec3 eye = eyePosition();
 		const Mat4 view = makeLookAt(eye, camTarget, upVec());
-		const Mat4 proj = makePerspective(camFovDeg * kPi / 180.f, float(fbW) / float(std::max(fbH, 1)), nearPlane, farPlane);
+		const float aspect = float(fbW) / float(std::max(fbH, 1));
+		const Mat4 proj = makePerspectiveFromTanHalf(effectiveTanHalf(aspect), aspect, nearPlane, farPlane);
 		const Mat4 vp = mul(proj, view);
 
 		const Vec3 lDir = vnorm(lightPos);
@@ -831,7 +840,7 @@ private:
 		const Vec3 s = vnorm(vcross(f, m_scene.upVec()));
 		const Vec3 u = vcross(s, f);
 		const float aspect = float(m_cssW) / float(std::max(m_cssH, 1));
-		const float tanHalf = std::tan(m_scene.camFovDeg * 0.5f * kPi / 180.f);
+		const float tanHalf = m_scene.effectiveTanHalf(aspect);
 		const float ndcX = (2.f * mx / float(std::max(m_cssW, 1)) - 1.f) * aspect * tanHalf;
 		const float ndcY = (1.f - 2.f * my / float(std::max(m_cssH, 1))) * tanHalf;
 		dir = vnorm(vadd(vadd(f, vmul(s, ndcX)), vmul(u, ndcY)));

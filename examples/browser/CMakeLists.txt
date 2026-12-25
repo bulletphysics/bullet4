@@ -274,7 +274,7 @@ if(EMSCRIPTEN)
     -sINITIAL_MEMORY=128MB
     -sMAXIMUM_MEMORY=1GB
     -sSTACK_SIZE=8MB
-    -sEXPORTED_RUNTIME_METHODS=ccall,cwrap
+    -sEXPORTED_RUNTIME_METHODS=ccall,cwrap,UTF8ToString
     "SHELL:--preload-file ${B4_EXAMPLES_ROOT}/nist_nutbolt/data@/data/nist_nutbolt"
   )
   if(EXISTS "${_B4_GEAR_DIR}")
