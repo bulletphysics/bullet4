@@ -268,11 +268,19 @@ __global__ void forceKernel(Batch batch, const Body* all, float* output)
 
 void solve(int count, Batch batch, b4_cuRigidBodyData* bodies, float dt, int iterations, cudaStream_t stream)
 {
+#ifdef __EMSCRIPTEN__
+	B4_LAUNCH_COOP(solveKernel, count, 1, 0, stream)(batch, bodies, dt, iterations);
+#else
 	B4_LAUNCH_COOP(solveKernel, count, kBlock, 0, stream)(batch, bodies, dt, iterations);
+#endif
 }
 
 void forces(int count, Batch batch, const b4_cuRigidBodyData* bodies, float* output, cudaStream_t stream)
 {
+#ifdef __EMSCRIPTEN__
+	B4_LAUNCH_COOP(forceKernel, count, 1, 0, stream)(batch, bodies, output);
+#else
 	B4_LAUNCH_COOP(forceKernel, count, kBlock, 0, stream)(batch, bodies, output);
+#endif
 }
 }

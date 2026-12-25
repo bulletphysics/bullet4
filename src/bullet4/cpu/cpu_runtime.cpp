@@ -134,13 +134,15 @@ inline void switchContext(Context& from, Context& to)
 //	WebAssembly cannot switch stacks without Asyncify; standard Bullet 4 physics launches do not need fibers.
 namespace
 {
+thread_local const char* t_emscriptenKernel = nullptr;
 struct Context
 {
 };
 [[noreturn]] void noFibers()
 {
-	std::fprintf(stderr, "bullet4 (CPU, WebAssembly): a kernel waits at __syncthreads() or a warp collective, "
-						 "which needs fibers: not in this build\n");
+	std::fprintf(stderr, "bullet4 (CPU, WebAssembly): kernel '%s' waits at __syncthreads() or a warp collective, "
+						 "which needs fibers: not in this build\n",
+				 t_emscriptenKernel ? t_emscriptenKernel : "<unknown>");
 	std::fflush(stderr);
 	std::abort();
 }
@@ -1234,6 +1236,9 @@ void run(const char* name, const char* file, bool cooperative, dim3 grid, dim3 b
 		return;
 	if (threads > 1024)
 		fail("a launch with more than 1024 threads per block");
+#ifdef __EMSCRIPTEN__
+	t_emscriptenKernel = name;
+#endif
 	if (s_profiling.load(std::memory_order_relaxed))
 	{
 		const auto start = std::chrono::steady_clock::now();

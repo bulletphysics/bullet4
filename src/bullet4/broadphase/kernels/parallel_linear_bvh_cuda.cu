@@ -988,6 +988,24 @@ int mergedAabbCountedPartials(int capacity) { return std::max(1, b4_GridStrideBl
 void separateAndMergeAabbsCounted(int capacity, const b4_AabbCL* unseparatedAabbs, const int* aabbIndices,
 								  b4_AabbCL* out_aabbs, const int* gNum, b4_AabbCL* out_merged, cudaStream_t stream)
 {
+#ifdef __EMSCRIPTEN__
+	(void)capacity;
+	(void)stream;
+	const int n = gNum ? *gNum : 0;
+	const float inf = __int_as_float(0x7f800000);
+	b4_cuFloat4 lo = b4_cuMakeFloat4(inf, inf, inf, inf);
+	b4_cuFloat4 hi = b4_cuMakeFloat4(-inf, -inf, -inf, -inf);
+	for (int i = 0; i < n; ++i)
+	{
+		const b4_AabbCL aabb = unseparatedAabbs[aabbIndices[i]];
+		out_aabbs[i] = aabb;
+		lo = b4_Min(lo, aabb.m_min);
+		hi = b4_Max(hi, aabb.m_max);
+	}
+	out_merged[0].m_min = lo;
+	out_merged[0].m_max = hi;
+	return;
+#endif
 	const int blocks = mergedAabbCountedPartials(capacity);
 	B4_LAUNCH_COOP(separateAndMergeAabbsCountedImpl, blocks, kCountedBlock, 0, stream)(unseparatedAabbs, aabbIndices, out_aabbs,
 																			gNum, out_merged);
@@ -1144,6 +1162,27 @@ void findDistanceFromRoot(int blocks, int blockSize, int* rootNodeIndex, int* in
 						  int* out_maxDistanceFromRoot, int* out_distanceFromRoot, int numInternalNodes,
 						  cudaStream_t stream)
 {
+#ifdef __EMSCRIPTEN__
+	(void)blocks;
+	(void)blockSize;
+	(void)rootNodeIndex;
+	(void)stream;
+	int maxDist = 0;
+	for (int i = 0; i < numInternalNodes; ++i)
+	{
+		int d = 0;
+		int parent = internalNodeParentNodes[i];
+		while (parent != B4_PLBVH_ROOT_NODE_MARKER)
+		{
+			parent = internalNodeParentNodes[parent];
+			++d;
+		}
+		out_distanceFromRoot[i] = d;
+		if (d > maxDist) maxDist = d;
+	}
+	if (out_maxDistanceFromRoot) *out_maxDistanceFromRoot = maxDist;
+	return;
+#endif
 	B4_LAUNCH_COOP(findDistanceFromRootImpl, blocks, blockSize, 0, stream)(rootNodeIndex, internalNodeParentNodes,
 															   out_maxDistanceFromRoot, out_distanceFromRoot,
 															   numInternalNodes);

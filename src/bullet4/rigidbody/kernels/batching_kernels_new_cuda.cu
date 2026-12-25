@@ -159,7 +159,12 @@ void CreateBatchesBruteForce(int blocks, int blockSize, b4_cuContact4Data* gCons
 void CreateBatchesNew(int blocks, int blockSize, b4_cuContact4Data* gConstraints, const unsigned int* gN,
 					  const unsigned int* gStart, int* batchSizes, int staticIdx, cudaStream_t stream)
 {
+#ifdef __EMSCRIPTEN__
+	(void)blockSize;
+	B4_LAUNCH_COOP(createBatchesNewImpl, blocks, 1, 0, stream)(gConstraints, gN, gStart, batchSizes, staticIdx);
+#else
 	B4_LAUNCH_COOP(createBatchesNewImpl, blocks, blockSize, 0, stream)(gConstraints, gN, gStart, batchSizes, staticIdx);
+#endif
 }
 
 }  // namespace b4_cuda

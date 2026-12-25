@@ -1158,6 +1158,31 @@ void solveJointCells(b4_GpuSolverBody* bodies, b4_SolverConstraint* rows,
 	const int* batches, b4_cuInt4 split, int colour, cudaStream_t stream, int solveWidth)
 {
 	const int blocks = colour == 8 ? 1 : split.x * split.y * split.z / 8;
+#ifdef __EMSCRIPTEN__
+	(void)stream;
+	(void)solveWidth;
+	for (int group = 0; group < blocks; ++group)
+	{
+		int cell = split.x * split.y * split.z;
+		if (colour < 8)
+		{
+			const int z = (group / (split.x * split.y / 4)) * 2 + ((colour & 4) >> 2);
+			const int rem = group % (split.x * split.y / 4);
+			const int y = (rem / (split.x / 2)) * 2 + ((colour & 2) >> 1);
+			const int x = (rem % (split.x / 2)) * 2 + (colour & 1);
+			cell = x + y * split.x + z * split.x * split.y;
+		}
+		const int end = offsets[cell] + counts[cell];
+		const int nBatches = batches[cell];
+		for (int index = offsets[cell]; index < end && records[index].m_batchIdx < nBatches; ++index)
+		{
+			const int joint = records[index].m_childIndexA;
+			if (!(constraints[joint].m_flags & B4_CONSTRAINT_FLAG_ENABLED)) continue;
+			solveJointRows(bodies, rows, rowOffsets[joint], rowCounts[joint]);
+		}
+	}
+	return;
+#endif
 	if (solveWidth == 64)
 		B4_LAUNCH_COOP(solveJointCellsImpl<64>, blocks, 64, 0, stream)(bodies, rows, rowCounts, rowOffsets,
 			constraints, records, counts, offsets, batches, split, colour);
