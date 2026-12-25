@@ -1,5 +1,7 @@
 # Bullet 4
 
+**Bullet 4 is an early [4.0.0-alpha](VERSION) release.** APIs and examples may change during the alpha.
+
 **[Bullet 4 Quickstart Guide](docs/bullet4quickstart.md)** · [C++/CUDA samples](examples/README.md) · [Python quickstart](https://github.com/bulletphysics/metamorphysics/blob/main/docs/quickstart.md) · [Paper](https://arxiv.org/abs/2612.29337)
 
 Bullet 4 simulates rigid bodies, articulated robots and deformables on CUDA or a multithreaded CPU.
