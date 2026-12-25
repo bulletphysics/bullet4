@@ -297,11 +297,12 @@ public:
 	int marbleTexId = -1;
 	std::vector<float> lineVerts;  // x,y,z, r,g,b
 
+	static constexpr float kDefaultFovDeg = 90.f;  // matches TinyCamera b3CreateFrustum(-near, +near)
 	Vec3 camTarget{0, 2, 0};
 	float camDist = 18.f;
 	float camYaw = 35.f;
 	float camPitch = -22.f;
-	float camFovDeg = 45.f;
+	float camFovDeg = kDefaultFovDeg;
 	int upAxis = 1;
 	float nearPlane = 0.05f;
 	float farPlane = 400.f;
@@ -351,6 +352,7 @@ public:
 		shapes.clear();
 		instances.clear();
 		lineVerts.clear();
+		camFovDeg = kDefaultFovDeg;
 	}
 
 	int registerTexture(const unsigned char* rgb, int width, int height, bool flipY) override
@@ -576,7 +578,10 @@ public:
 		farPlane = farP;
 	}
 
-	void setCameraFov(float fovDeg) override { camFovDeg = std::clamp(fovDeg, 10.f, 120.f); }
+	void setCameraFov(float fovDeg) override
+	{
+		camFovDeg = (fovDeg > 0.f) ? std::clamp(fovDeg, 10.f, 120.f) : kDefaultFovDeg;
+	}
 
 	void setCameraTarget(Vec3 target) override { camTarget = target; }
 
