@@ -262,6 +262,13 @@ out vec4 oColor;
 void main() { oColor = vec4(vCol, 1.0); }
 )";
 
+struct WebTextureCPU
+{
+	int width = 0;
+	int height = 0;
+	std::vector<unsigned char> rgba;
+};
+
 struct WebShape
 {
 	GLuint vao = 0, vbo = 0, ibo = 0, instVbo = 0;
@@ -271,6 +278,13 @@ struct WebShape
 	bool doubleSided = false;
 	float roughness = 0.35f;
 	float metallic = 0.0f;
+	int ptMaterial = 0;  // 0=Lambertian, 1=Metal, 2=Dielectric, 3=Emissive
+	float ptParam = 0.f;
+	float coat = 0.f;
+	float coatFuzz = 0.f;
+	float coatGrazing = 0.f;
+	std::vector<float> verts9;
+	std::vector<int> indices;
 	std::vector<int> instanceIds;
 	bool dirty = true;
 };
@@ -294,8 +308,12 @@ public:
 	std::vector<WebShape> shapes;
 	std::vector<WebInstance> instances;
 	std::vector<GLuint> textures;
+	std::vector<WebTextureCPU> texturesCpu;
 	int marbleTexId = -1;
 	std::vector<float> lineVerts;  // x,y,z, r,g,b
+	bool ptStructureDirty = true;
+	bool ptInstancesDirty = true;
+	std::vector<float> ptInstBuf;
 
 	static constexpr float kDefaultFovDeg = 90.f;  // matches TinyCamera b3CreateFrustum(-near, +near)
 	Vec3 camTarget{0, 2, 0};
@@ -351,8 +369,15 @@ public:
 		}
 		shapes.clear();
 		instances.clear();
+		for (GLuint t : textures)
+			if (t) glDeleteTextures(1, &t);
+		textures.clear();
+		texturesCpu.clear();
+		marbleTexId = -1;
 		lineVerts.clear();
 		camFovDeg = kDefaultFovDeg;
+		ptStructureDirty = true;
+		ptInstancesDirty = true;
 	}
 
 	int registerTexture(const unsigned char* rgb, int width, int height, bool flipY) override
@@ -362,6 +387,10 @@ public:
 		glGenTextures(1, &tex);
 		glBindTexture(GL_TEXTURE_2D, tex);
 		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+		WebTextureCPU cpuTex;
+		cpuTex.width = width;
+		cpuTex.height = height;
+		cpuTex.rgba.resize(size_t(width) * size_t(height) * 4u);
 		if (flipY)
 		{
 			const size_t row = size_t(width) * 3u;
@@ -369,10 +398,24 @@ public:
 			for (int y = 0; y < height; ++y)
 				std::memcpy(&flipped[size_t(y) * row], &rgb[size_t(height - 1 - y) * row], row);
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, width, height, 0, GL_RGB, GL_UNSIGNED_BYTE, flipped.data());
+			for (size_t p = 0, np = size_t(width) * size_t(height); p < np; ++p)
+			{
+				cpuTex.rgba[4 * p + 0] = flipped[3 * p + 0];
+				cpuTex.rgba[4 * p + 1] = flipped[3 * p + 1];
+				cpuTex.rgba[4 * p + 2] = flipped[3 * p + 2];
+				cpuTex.rgba[4 * p + 3] = 255;
+			}
 		}
 		else
 		{
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, width, height, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb);
+			for (size_t p = 0, np = size_t(width) * size_t(height); p < np; ++p)
+			{
+				cpuTex.rgba[4 * p + 0] = rgb[3 * p + 0];
+				cpuTex.rgba[4 * p + 1] = rgb[3 * p + 1];
+				cpuTex.rgba[4 * p + 2] = rgb[3 * p + 2];
+				cpuTex.rgba[4 * p + 3] = 255;
+			}
 		}
 		glGenerateMipmap(GL_TEXTURE_2D);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
@@ -380,6 +423,8 @@ public:
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
 		textures.push_back(tex);
+		texturesCpu.push_back(std::move(cpuTex));
+		ptStructureDirty = true;
 		return int(textures.size()) - 1;
 	}
 
@@ -427,17 +472,22 @@ public:
 			glVertexAttribDivisor(2 + k, 1);
 		}
 		glBindVertexArray(0);
+		if (verts9 && numVerts > 0) s.verts9.assign(verts9, verts9 + size_t(numVerts) * 9u);
+		if (indices && numIndices > 0) s.indices.assign(indices, indices + size_t(numIndices));
 		shapes.push_back(std::move(s));
+		ptStructureDirty = true;
 		return int(shapes.size()) - 1;
 	}
 
 	void updateMesh(int shapeId, const float* verts9) override
 	{
 		if (shapeId < 0 || shapeId >= int(shapes.size()) || !verts9) return;
-		const auto& s = shapes[shapeId];
+		auto& s = shapes[shapeId];
 		if (!s.vbo || s.numVerts <= 0) return;
 		glBindBuffer(GL_ARRAY_BUFFER, s.vbo);
 		glBufferSubData(GL_ARRAY_BUFFER, 0, GLsizeiptr(size_t(s.numVerts) * 9 * sizeof(float)), verts9);
+		s.verts9.assign(verts9, verts9 + size_t(s.numVerts) * 9u);
+		ptStructureDirty = true;
 	}
 
 	int registerMesh(const float* verts9, int numVerts, const int* indices, int numIndices) override
@@ -497,14 +547,23 @@ public:
 	void setShapeMaterial(int shapeId, MaterialType mat, float param) override
 	{
 		if (shapeId < 0 || shapeId >= int(shapes.size())) return;
-		shapes[shapeId].metallic = (mat == MaterialType::Metal) ? 0.85f : 0.0f;
-		shapes[shapeId].roughness = std::clamp(param, 0.04f, 1.0f);
+		auto& s = shapes[shapeId];
+		s.metallic = (mat == MaterialType::Metal) ? 0.85f : 0.0f;
+		s.roughness = std::clamp(param, 0.04f, 1.0f);
+		s.ptMaterial = int(mat);
+		s.ptParam = param;
+		ptStructureDirty = true;
 	}
 
-	void setShapeCoat(int shapeId, float reflectance, float fuzz, float) override
+	void setShapeCoat(int shapeId, float reflectance, float fuzz, float grazing) override
 	{
 		if (shapeId < 0 || shapeId >= int(shapes.size())) return;
-		if (reflectance > 0.1f) shapes[shapeId].roughness = std::min(shapes[shapeId].roughness, std::clamp(0.08f + fuzz, 0.04f, 0.25f));
+		auto& s = shapes[shapeId];
+		if (reflectance > 0.1f) s.roughness = std::min(s.roughness, std::clamp(0.08f + fuzz, 0.04f, 0.25f));
+		s.coat = reflectance;
+		s.coatFuzz = fuzz;
+		s.coatGrazing = grazing;
+		ptStructureDirty = true;
 	}
 
 	int addInstance(int shapeId, Vec3 pos, Quat quat, Vec3 color, Vec3 scale, float opacity) override
@@ -520,6 +579,7 @@ public:
 		instances.push_back(ins);
 		shapes[shapeId].instanceIds.push_back(id);
 		shapes[shapeId].dirty = true;
+		ptStructureDirty = true;
 		return id;
 	}
 
@@ -530,6 +590,7 @@ public:
 		ins.pos[0] = pos.x; ins.pos[1] = pos.y; ins.pos[2] = pos.z;
 		ins.quat[0] = quat.x; ins.quat[1] = quat.y; ins.quat[2] = quat.z; ins.quat[3] = quat.w;
 		shapes[ins.shapeId].dirty = true;
+		ptInstancesDirty = true;
 	}
 
 	void setColor(int id, Vec3 color, float opacity) override
@@ -538,6 +599,7 @@ public:
 		auto& ins = instances[id];
 		ins.color[0] = color.x; ins.color[1] = color.y; ins.color[2] = color.z; ins.color[3] = opacity;
 		shapes[ins.shapeId].dirty = true;
+		ptStructureDirty = true;
 	}
 
 	void commitTransforms() override
@@ -594,8 +656,21 @@ public:
 
 	void orbitCameraYaw(float deltaDeg) override { camYaw += deltaDeg; }
 
-	void setBackgroundColor(float r, float g, float b) override { bgColor[0] = r; bgColor[1] = g; bgColor[2] = b; }
-	void setLightPosition(Vec3 pos) override { lightPos = pos; }
+	void setBackgroundColor(float r, float g, float b) override
+	{
+		if (std::fabs(bgColor[0] - r) > 1e-4f || std::fabs(bgColor[1] - g) > 1e-4f || std::fabs(bgColor[2] - b) > 1e-4f)
+			ptStructureDirty = true;
+		bgColor[0] = r;
+		bgColor[1] = g;
+		bgColor[2] = b;
+	}
+	void setLightPosition(Vec3 pos) override
+	{
+		if (std::fabs(lightPos.x - pos.x) > 1e-4f || std::fabs(lightPos.y - pos.y) > 1e-4f ||
+			std::fabs(lightPos.z - pos.z) > 1e-4f)
+			ptStructureDirty = true;
+		lightPos = pos;
+	}
 	void setShadowMapWorldSize(float s) override { shadowWorldSize = s; }
 
 	Vec3 eyePosition() const
@@ -618,6 +693,110 @@ public:
 		// On portrait mobile screens (aspect < 1), widen vertical FOV so horizontal framing keeps full robots in view.
 		if (aspect < 1.f) th /= std::max(aspect, 0.56f);
 		return th;
+	}
+
+	void packPtInstances()
+	{
+		ptInstBuf.resize(instances.size() * 16u);
+		for (size_t i = 0; i < instances.size(); ++i)
+		{
+			const auto& ins = instances[i];
+			float* dst = &ptInstBuf[i * 16u];
+			dst[0] = float(ins.shapeId);
+			dst[1] = ins.pos[0]; dst[2] = ins.pos[1]; dst[3] = ins.pos[2];
+			dst[4] = ins.quat[0]; dst[5] = ins.quat[1]; dst[6] = ins.quat[2]; dst[7] = ins.quat[3];
+			dst[8] = ins.scale[0]; dst[9] = ins.scale[1]; dst[10] = ins.scale[2];
+			dst[11] = ins.color[0]; dst[12] = ins.color[1]; dst[13] = ins.color[2]; dst[14] = ins.color[3];
+			dst[15] = 0.f;
+		}
+	}
+
+	void renderPathTracer(int cssW, int cssH, int fbW, int fbH, bool showGrid)
+	{
+		bool moved = false;
+		if (ptStructureDirty)
+		{
+			packPtInstances();
+			EM_ASM({
+				if (window.B4PT) window.B4PT.beginScene($0, $1, $2, $3, $4, $5, $6);
+			}, upAxis, bgColor[0], bgColor[1], bgColor[2], lightPos.x, lightPos.y, lightPos.z);
+			for (const auto& t : texturesCpu)
+			{
+				EM_ASM({
+					if (window.B4PT) window.B4PT.addTexture($0, $1, $2);
+				}, t.rgba.data(), t.width, t.height);
+			}
+			for (const auto& s : shapes)
+			{
+				EM_ASM({
+					if (window.B4PT) window.B4PT.addShape($0, $1, $2, $3, $4, $5, $6, $7, $8, $9);
+				}, s.verts9.empty() ? nullptr : s.verts9.data(), int(s.verts9.size() / 9),
+				   s.indices.empty() ? nullptr : s.indices.data(), int(s.indices.size()), s.textureIndex,
+				   s.ptMaterial, s.ptParam, s.coat, s.coatFuzz, s.coatGrazing);
+			}
+			EM_ASM({
+				if (window.B4PT) window.B4PT.finishScene($0, $1);
+			}, ptInstBuf.empty() ? nullptr : ptInstBuf.data(), int(instances.size()));
+			ptStructureDirty = false;
+			ptInstancesDirty = false;
+			moved = true;
+		}
+		else if (ptInstancesDirty)
+		{
+			packPtInstances();
+			EM_ASM({
+				if (window.B4PT) window.B4PT.updateInstances($0, $1);
+			}, ptInstBuf.empty() ? nullptr : ptInstBuf.data(), int(instances.size()));
+			ptInstancesDirty = false;
+			moved = true;
+		}
+
+		const Vec3 eye = eyePosition();
+		const Vec3 up = upVec();
+		const float aspect = float(std::max(cssW, 1)) / float(std::max(cssH, 1));
+		const float fovYDeg = 2.f * std::atan(effectiveTanHalf(aspect)) * 180.f / kPi;
+		EM_ASM({
+			if (window.B4PT) window.B4PT.render($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12);
+		}, eye.x, eye.y, eye.z, camTarget.x, camTarget.y, camTarget.z, up.x, up.y, up.z, fovYDeg, cssW, cssH,
+		   moved ? 1 : 0);
+
+		// Transparent WebGL2 overlay pass (Dear ImGui + optional grid/debug lines composited over #pt-canvas)
+		glViewport(0, 0, fbW, fbH);
+		glClearColor(0.f, 0.f, 0.f, 0.f);
+		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+		if (showGrid)
+		{
+			const Vec3 gc(0.32f, 0.35f, 0.40f);
+			for (int i = -15; i <= 15; ++i)
+			{
+				const float f = float(i);
+				if (upAxis == 2)
+				{
+					drawLine(Vec3(f, -15, 0), Vec3(f, 15, 0), gc, 1.f);
+					drawLine(Vec3(-15, f, 0), Vec3(15, f, 0), gc, 1.f);
+				}
+				else
+				{
+					drawLine(Vec3(f, 0, -15), Vec3(f, 0, 15), gc, 1.f);
+					drawLine(Vec3(-15, 0, f), Vec3(15, 0, f), gc, 1.f);
+				}
+			}
+		}
+		if (!lineVerts.empty())
+		{
+			const Mat4 view = makeLookAt(eye, camTarget, up);
+			const Mat4 proj = makePerspectiveFromTanHalf(effectiveTanHalf(aspect), aspect, nearPlane, farPlane);
+			const Mat4 vp = mul(proj, view);
+			glUseProgram(lineProg);
+			glUniformMatrix4fv(glGetUniformLocation(lineProg, "uViewProj"), 1, GL_FALSE, vp.m);
+			glBindVertexArray(lineVao);
+			glBindBuffer(GL_ARRAY_BUFFER, lineVbo);
+			glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(lineVerts.size() * sizeof(float)), lineVerts.data(),
+						 GL_DYNAMIC_DRAW);
+			glDrawArrays(GL_LINES, 0, GLsizei(lineVerts.size() / 6));
+			lineVerts.clear();
+			glBindVertexArray(0);
+		}
 	}
 
 	void render(int fbW, int fbH, bool showGrid)
@@ -740,7 +919,8 @@ public:
 		emscripten_webgl_init_context_attributes(&attrs);
 		attrs.majorVersion = 2;
 		attrs.minorVersion = 0;
-		attrs.alpha = EM_FALSE;
+		attrs.alpha = EM_TRUE;
+		attrs.premultipliedAlpha = EM_TRUE;
 		attrs.depth = EM_TRUE;
 		attrs.antialias = EM_TRUE;
 		m_ctx = emscripten_webgl_create_context("#canvas", &attrs);
@@ -797,7 +977,67 @@ public:
 		ImGui::NewFrame();
 	}
 
-	void renderScene(bool showGrid) override { m_scene.render(m_fbW, m_fbH, showGrid); }
+	void renderScene(bool showGrid) override
+	{
+		const bool ptActive =
+			EM_ASM_INT({ return (window.B4PT && window.B4PT.isEnabled() && window.B4PT.isReady()) ? 1 : 0; }) != 0;
+		if (ptActive && !m_scene.instances.empty())
+		{
+			m_scene.renderPathTracer(m_cssW, m_cssH, m_fbW, m_fbH, showGrid);
+		}
+		else
+		{
+			if (ptActive) EM_ASM({ if (window.B4PT) window.B4PT.setCanvasVisible(0); });
+			m_scene.render(m_fbW, m_fbH, showGrid);
+		}
+	}
+
+	bool supportsPathTracer() const override
+	{
+		return EM_ASM_INT({ return (window.B4PT && window.B4PT.isSupported()) ? 1 : 0; }) != 0;
+	}
+
+	bool pathTracerEnabled() const override
+	{
+		return EM_ASM_INT({ return (window.B4PT && window.B4PT.isEnabled()) ? 1 : 0; }) != 0;
+	}
+
+	void setPathTracerEnabled(bool enabled) override
+	{
+		EM_ASM({ if (window.B4PT) window.B4PT.setEnabled($0); }, enabled ? 1 : 0);
+		if (enabled) m_scene.ptStructureDirty = true;
+	}
+
+	void drawPathTracerSettingsGui() override
+	{
+		const bool ready = EM_ASM_INT({ return (window.B4PT && window.B4PT.isReady()) ? 1 : 0; }) != 0;
+		if (!ready)
+		{
+			ImGui::TextDisabled("Compiling WebGPU path tracer shaders...");
+			return;
+		}
+		float scale = float(EM_ASM_DOUBLE({ return window.B4PT ? window.B4PT.getScale() : 0.75; }));
+		if (ImGui::SliderFloat("Render Scale", &scale, 0.33f, 1.0f, "%.2f"))
+			EM_ASM({ if (window.B4PT) window.B4PT.setScale($0); }, scale);
+		float exp = float(EM_ASM_DOUBLE({ return window.B4PT ? window.B4PT.getExposure() : 0.9; }));
+		if (ImGui::SliderFloat("Exposure", &exp, 0.2f, 2.5f, "%.2f"))
+			EM_ASM({ if (window.B4PT) window.B4PT.setExposure($0); }, exp);
+		int tm = EM_ASM_INT({ return window.B4PT ? window.B4PT.getTonemap() : 1; });
+		const char* tms[] = {"Clamp", "ACES", "Reinhard"};
+		if (ImGui::Combo("Tonemap", &tm, tms, 3))
+			EM_ASM({ if (window.B4PT) window.B4PT.setTonemap($0); }, tm);
+		bool den = EM_ASM_INT({ return window.B4PT ? window.B4PT.getDenoise() : 1; }) != 0;
+		if (ImGui::Checkbox("Denoiser (SVGF)", &den))
+			EM_ASM({ if (window.B4PT) window.B4PT.setDenoise($0); }, den ? 1 : 0);
+		ImGui::SameLine();
+		bool taa = EM_ASM_INT({ return window.B4PT ? window.B4PT.getTaa() : 1; }) != 0;
+		if (ImGui::Checkbox("TAA", &taa))
+			EM_ASM({ if (window.B4PT) window.B4PT.setTaa($0); }, taa ? 1 : 0);
+		ImGui::SameLine();
+		bool sharc = EM_ASM_INT({ return window.B4PT ? window.B4PT.getSharc() : 1; }) != 0;
+		if (ImGui::Checkbox("SHARC GI", &sharc))
+			EM_ASM({ if (window.B4PT) window.B4PT.setSharc($0); }, sharc ? 1 : 0);
+	}
 
 	void endFrame(const std::string&) override
 	{

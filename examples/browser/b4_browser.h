@@ -176,6 +176,7 @@ private:
 	void drawExampleTreeContent(bool closeOnSelect);
 	void drawSolverControlsContent();
 	void drawInspectorContent(bool compact);
+	void drawWebBackendControls(bool compact);
 	void drawMobileDrawer();
 	void drawMinimalHud();
 	void applyStudioTheme();

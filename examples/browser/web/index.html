@@ -39,17 +39,50 @@
       background: #14171f;
       font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
     }
-    #canvas {
+    #pt-canvas, #canvas {
+      position: fixed;
+      inset: 0;
       display: block;
       width: 100vw;
       height: 100vh;
       height: 100dvh;
+    }
+    #pt-canvas {
+      z-index: 1;
+      display: none;
+      pointer-events: none;
+    }
+    #canvas {
+      z-index: 2;
       touch-action: none;
       user-select: none;
       -webkit-user-select: none;
       -webkit-touch-callout: none;
       outline: none;
     }
+    #gpu-toast {
+      position: fixed;
+      left: 50%;
+      bottom: calc(14px + var(--b));
+      transform: translateX(-50%);
+      z-index: 18;
+      padding: 8px 14px;
+      border-radius: 18px;
+      background: rgba(15, 18, 25, 0.84);
+      border: 1px solid rgba(126, 194, 255, 0.35);
+      color: #e6e9ef;
+      font: 500 12px/1.3 system-ui, -apple-system, sans-serif;
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.25s ease;
+      max-width: calc(100vw - 32px);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #gpu-toast.show { opacity: 1; }
     #loading {
       position: fixed;
       inset: 0;
@@ -161,7 +194,9 @@
     <div id="load-title">Loading Metamorphysics · Bullet 4 Example Browser...</div>
     <small id="load-status">Initializing runtime...</small>
   </div>
+  <canvas id="pt-canvas"></canvas>
   <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+  <div id="gpu-toast" role="status" aria-live="polite"></div>
   <div id="mob-pill">
     <button id="mob-toggle" type="button" aria-label="Open menu" title="Examples & Controls">
       <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
@@ -401,6 +436,7 @@
       });
     })();
   </script>
+  <script type="module" src="webgpu_bridge.js"></script>
   {{{ SCRIPT }}}
 </body>
 </html>

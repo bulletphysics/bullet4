@@ -507,6 +507,7 @@ void ExampleBrowser::activateExample(int index, bool preserveParams)
 		}
 	}
 	if (!m_flyUserOverride) m_host->setMouseLook(m_ctx.defaultFlyCamera);
+#ifndef __EMSCRIPTEN__
 	if (m_host->supportsPathTracer() && !m_ptUserOverride)
 	{
 		if (m_ctx.preferPathTracer)
@@ -523,6 +524,7 @@ void ExampleBrowser::activateExample(int index, bool preserveParams)
 			beginGraphicsCheck();
 		}
 	}
+#endif
 
 	// If recording is active when the user resets (R) or changes a scene preset, cleanly re-anchor the
 	// recording at step 0 with the new sample/params so the saved .b4rec always replays the clean run!
@@ -1363,6 +1365,19 @@ void ExampleBrowser::drawMainMenuBar(float& menuBarH)
 	if (ImGui::BeginMenu("Render"))
 	{
 		const bool pt = m_host->supportsPathTracer() && m_host->pathTracerEnabled();
+#ifdef __EMSCRIPTEN__
+		if (ImGui::MenuItem("WebGL 2 (Real-Time)", nullptr, !pt))
+		{
+			chooseRenderer(false);
+		}
+		if (m_host->supportsPathTracer())
+		{
+			if (ImGui::MenuItem("WebGPU Path Tracer", "P", pt))
+			{
+				chooseRenderer(true);
+			}
+		}
+#else
 		if (ImGui::MenuItem("OpenGL 3 (Real-Time)", nullptr, !pt))
 		{
 			chooseRenderer(false);
@@ -1374,6 +1389,7 @@ void ExampleBrowser::drawMainMenuBar(float& menuBarH)
 				chooseRenderer(true);
 			}
 		}
+#endif
 		ImGui::EndMenu();
 	}
 
@@ -1777,6 +1793,13 @@ void ExampleBrowser::drawInspectorContent(bool compact)
 	ImGui::PlotLines("##step_hist", m_stepMs, 180, m_histIdx, overlay, 0.f, maxMs, ImVec2(-1.f, compact ? 34.f : 46.f));
 
 	ImGui::Spacing();
+#ifdef __EMSCRIPTEN__
+	if (!compact)
+	{
+		drawWebBackendControls(false);
+		ImGui::Spacing();
+	}
+#endif
 
 	// 1. Example Parameters section
 	if (ImGui::CollapsingHeader("Example", ImGuiTreeNodeFlags_DefaultOpen))
@@ -1912,7 +1935,9 @@ void ExampleBrowser::drawInspectorContent(bool compact)
 		if (m_host->supportsPathTracer())
 		{
 			int rendIdx = m_host->pathTracerEnabled() ? 1 : 0;
-#ifdef __APPLE__
+#if defined(__EMSCRIPTEN__)
+			const char* rends[] = {"WebGL 2", "WebGPU Path Tracer"};
+#elif defined(__APPLE__)
 			const char* rends[] = {"OpenGL 3", "Metal Path Tracer"};
 #else
 			const char* rends[] = {"OpenGL 3", "CUDA Path Tracer"};
@@ -2149,6 +2174,119 @@ bool ExampleBrowser::isMobileLayout() const
 #endif
 }
 
+void ExampleBrowser::drawWebBackendControls(bool compact)
+{
+#ifdef __EMSCRIPTEN__
+	const bool isWuji = (std::strcmp(currentExampleName(), "Wuji Hand 2") == 0);
+	const bool gpuPhysSupported =
+		EM_ASM_INT({ return (window.B4WujiGPU && window.B4WujiGPU.isSupported()) ? 1 : 0; }) != 0;
+	const bool gpuPhysEnabled =
+		EM_ASM_INT({ return (window.B4WujiGPU && window.B4WujiGPU.isEnabled()) ? 1 : 0; }) != 0;
+	const bool gpuPhysCompiling =
+		EM_ASM_INT({ return (window.B4WujiGPU && window.B4WujiGPU.isCompiling()) ? 1 : 0; }) != 0;
+	const int gpuHands = EM_ASM_INT({ return window.B4WujiGPU ? window.B4WujiGPU.numHands() : 16; });
+
+	const bool ptSupported = m_host && m_host->supportsPathTracer();
+	const bool ptEnabled = ptSupported && m_host->pathTracerEnabled();
+	const bool ptCompiling = EM_ASM_INT({ return (window.B4PT && window.B4PT.isCompiling()) ? 1 : 0; }) != 0;
+
+	const ImVec4 activeBg = (m_theme == 1) ? ImVec4(0.16f, 0.44f, 0.84f, 1.0f) : ImVec4(0.88f, 0.90f, 0.94f, 1.0f);
+	const ImVec4 activeBgHov = (m_theme == 1) ? ImVec4(0.20f, 0.50f, 0.90f, 1.0f) : ImVec4(0.95f, 0.97f, 1.0f, 1.0f);
+	const ImVec4 activeTxt = (m_theme == 1) ? ImVec4(1.0f, 1.0f, 1.0f, 1.0f) : ImVec4(0.06f, 0.08f, 0.12f, 1.0f);
+
+	auto segButton = [&](const char* label, bool active, bool disabled, float w, const char* tip) -> bool {
+		if (disabled) ImGui::BeginDisabled(true);
+		if (active)
+		{
+			ImGui::PushStyleColor(ImGuiCol_Button, activeBg);
+			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, activeBgHov);
+			ImGui::PushStyleColor(ImGuiCol_ButtonActive, activeBg);
+			ImGui::PushStyleColor(ImGuiCol_Text, activeTxt);
+		}
+		const bool clicked = ImGui::Button(label, ImVec2(w, 0.f));
+		if (active) ImGui::PopStyleColor(4);
+		if (disabled) ImGui::EndDisabled();
+		if (tip && tip[0]) drawTooltip(tip);
+		return clicked;
+	};
+
+	const float labelW = ImGui::CalcTextSize("Rendering").x + (compact ? 14.f : 12.f);
+	const float availW = std::max(120.f, ImGui::GetContentRegionAvail().x - labelW);
+	const float gap = ImGui::GetStyle().ItemSpacing.x;
+
+	// Row 1: Physics (CPU vs WebGPU)
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextDisabled("Physics");
+	ImGui::SameLine(labelW);
+	const float physW = (availW - gap) * 0.5f;
+	const bool physGpuActive = isWuji && gpuPhysEnabled && gpuPhysSupported;
+	if (segButton("CPU##phys_cpu", !physGpuActive, false, physW, "Bullet 4 / TDS CPU engine in WebAssembly"))
+	{
+		EM_ASM({ if (window.B4WujiGPU) window.B4WujiGPU.setEnabled(0); });
+	}
+	ImGui::SameLine();
+	const bool gpuPhysDisabled = !gpuPhysSupported || !isWuji;
+	const char* gpuPhysTip = !gpuPhysSupported
+								 ? "Requires WebGPU with >= 9 storage buffers per shader stage"
+								 : (isWuji ? "Wuji Hand 2 CUDA kernels ported to WebGPU (1-64 parallel hands)"
+										   : "WebGPU physics is available on Wuji Hand 2");
+	if (segButton(gpuPhysCompiling ? "WebGPU...##phys_gpu" : "WebGPU##phys_gpu", physGpuActive, gpuPhysDisabled, physW,
+				  gpuPhysTip))
+	{
+		EM_ASM({ if (window.B4WujiGPU) window.B4WujiGPU.setEnabled(1); });
+	}
+
+	// Row 2: Hands count (shown when WebGPU physics is active on Wuji Hand 2)
+	if (physGpuActive)
+	{
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextDisabled("Hands");
+		ImGui::SameLine(labelW);
+		static constexpr int kHands[4] = {1, 4, 16, 64};
+		const float hw = (availW - gap * 3.f) * 0.25f;
+		for (int i = 0; i < 4; ++i)
+		{
+			if (i > 0) ImGui::SameLine();
+			char lbl[24];
+			std::snprintf(lbl, sizeof(lbl), "%d##wgpu_h%d", kHands[i], kHands[i]);
+			if (segButton(lbl, gpuHands == kHands[i], false, hw, "Number of parallel Wuji Hand 2 worlds on WebGPU"))
+			{
+				EM_ASM({ if (window.B4WujiGPU) window.B4WujiGPU.setHands($0); }, kHands[i]);
+			}
+		}
+	}
+
+	// Row 3: Rendering (WebGL2 vs WebGPU Path Tracer — independent of Physics, works on all examples!)
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextDisabled("Rendering");
+	ImGui::SameLine(labelW);
+	const float minGlW = ImGui::CalcTextSize("WebGL2").x + ImGui::GetStyle().FramePadding.x * 2.f + 8.f;
+	const float glW = std::min(availW * 0.42f, std::max(minGlW, availW * 0.34f));
+	const float ptW = std::max(60.f, availW - glW - gap);
+	if (segButton("WebGL2##ren_gl", !ptEnabled, false, glW, "Real-time WebGL2 rasterizer"))
+	{
+		chooseRenderer(false);
+	}
+	ImGui::SameLine();
+	const bool fitsFullPt = (ImGui::CalcTextSize("WebGPU (Path Tracer)").x + ImGui::GetStyle().FramePadding.x * 2.f + 4.f) <= ptW;
+	const char* ptLabel = ptCompiling ? "Path Tracer...##ren_pt"
+									  : (fitsFullPt ? "WebGPU (Path Tracer)##ren_pt" : "WebGPU Path Tracer##ren_pt");
+	if (!ptCompiling && !fitsFullPt &&
+		(ImGui::CalcTextSize("WebGPU Path Tracer").x + ImGui::GetStyle().FramePadding.x * 2.f + 4.f) > ptW)
+	{
+		ptLabel = "Path Tracer##ren_pt";
+	}
+	const char* ptTip = ptSupported ? "Real-time WebGPU TinyPathTracer (SVGF + TAAU + SHARC GI)"
+									: "Requires hardware WebGPU (Chrome/Edge on Windows/Mac, Safari 26+, or ?cpu=1)";
+	if (segButton(ptLabel, ptEnabled, !ptSupported, ptW, ptTip))
+	{
+		chooseRenderer(true);
+	}
+#else
+	(void)compact;
+#endif
+}
+
 void ExampleBrowser::drawMobileDrawer()
 {
 	// Single stacked mobile pane (inspired by pybullet.org/metamorphysics):
@@ -2198,6 +2336,9 @@ void ExampleBrowser::drawMobileDrawer()
 		}
 		ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8.f, ImGui::GetWindowContentRegionMax().x - closeW));
 		if (ImGui::Button("X##mob_close", ImVec2(closeW, 0.f))) m_showUI = false;
+
+		// Up-front independent Physics & Rendering selectors (matching pybullet.org/metamorphysics)
+		drawWebBackendControls(true);
 
 		// Touch-friendly 4-button transport strip
 		const float btnW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 3.f) / 4.f;

@@ -27,6 +27,9 @@
 #if !defined(__EMSCRIPTEN__) && !defined(B4_CPU)
 #include <cuda_runtime.h>
 #endif
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -498,6 +501,15 @@ public:
 #endif
 		m_useCudaEval = false;
 		m_useCpuCore = false;
+#ifdef __EMSCRIPTEN__
+		m_useWebGpu = false;
+		if (!ctx.offline && !m_wujiDocsDir.empty() && m_hasMeshes && webGpuWujiEnabled() && setupWebGpuEval(ctx))
+		{
+			m_useWebGpu = true;
+			applyWujiCamera(*ctx.scene, m_closeupApplied);
+			return;
+		}
+#endif
 		if (!ctx.offline && !m_wujiDocsDir.empty() && m_hasMeshes && setupCpuCoreEval(ctx))
 		{
 			m_useCpuCore = true;
@@ -525,6 +537,19 @@ public:
 			ctx.requestRestart = true;
 			return;
 		}
+#ifdef __EMSCRIPTEN__
+		{
+			const bool wantGpu = webGpuWujiEnabled();
+			const int wantHands = webGpuWujiHands();
+			if (wantGpu != m_useWebGpu || (m_useWebGpu && wantHands != m_webGpuHands))
+			{
+				if (wantGpu && wantHands > 1) ctx.params->setBool("Close-Up Camera", false);
+				else if (!wantGpu) ctx.params->setBool("Close-Up Camera", true);
+				ctx.requestRestart = true;
+				return;
+			}
+		}
+#endif
 		const bool closeupNow = ctx.params->getBool("Close-Up Camera", true);
 		if (closeupNow != m_closeupApplied)
 		{
@@ -539,6 +564,13 @@ public:
 		if (m_useCudaEval && m_evalHandle)
 		{
 			stepCudaEval(ctx, dt);
+			return;
+		}
+#endif
+#ifdef __EMSCRIPTEN__
+		if (m_useWebGpu)
+		{
+			stepWebGpuEval(ctx, dt);
 			return;
 		}
 #endif
@@ -585,6 +617,14 @@ public:
 						m_stats[2]);
 			ImGui::Text("Total goals/env: %.2f | %.2fM env-steps/s", m_stats[3], m_envStepsPerSec * 1e-6);
 			ImGui::TextDisabled("Zero-copy CUDA-GL VBO: %s", m_lastZeroCopy ? "ON" : "CPU fallback");
+		}
+		else if (m_useWebGpu)
+		{
+			ImGui::TextColored(ImVec4(0.32f, 0.88f, 0.56f, 1.0f), "Backend: WebGPU Compute (%d parallel hands)",
+							   m_renderN);
+			ImGui::Text("Goals: %.0f total (%.1f/min/hand) | Drops: %.0f", m_stats[0], m_stats[1], m_stats[2]);
+			ImGui::Text("Episodes: %.0f | Avg ori err: %.3f rad", m_stats[3], m_stats[4]);
+			ImGui::TextDisabled("Right-drag any red die to perturb it in the hand.");
 		}
 		else if (m_useCpuCore)
 		{
@@ -694,6 +734,55 @@ public:
 			return true;
 		}
 #endif
+#ifdef __EMSCRIPTEN__
+		if (m_useWebGpu && !m_webGpuPoses.empty())
+		{
+			const float ch = m_meshPack.cubeHalf + 0.004f;
+			int bestEnv = -1;
+			float bestT = 1e30f;
+			Vec3 bestLocalA{}, bestHitPt{}, bestOff{};
+			for (int i = 0; i < m_renderN; ++i)
+			{
+				const size_t base = size_t(i) * 245u + 33u * 7u;
+				if (base + 7u > m_webGpuPoses.size()) break;
+				const int gx = i % m_gridCols;
+				const int gy = i / m_gridCols;
+				const Vec3 off((float(gx) - 0.5f * float(m_gridCols - 1)) * kSpacingX,
+							   (float(gy) - 0.5f * float(m_gridRows - 1)) * kSpacingY, 0.f);
+				const Vec3 cPos(m_webGpuPoses[base + 0] + off.x, m_webGpuPoses[base + 1] + off.y,
+								m_webGpuPoses[base + 2]);
+				const Quat cQ(m_webGpuPoses[base + 3], m_webGpuPoses[base + 4], m_webGpuPoses[base + 5],
+							  m_webGpuPoses[base + 6]);
+				const float rad = ch * 1.6f;
+				const float ocx = ro.x - cPos.x, ocy = ro.y - cPos.y, ocz = ro.z - cPos.z;
+				const float b = ocx * rd.x + ocy * rd.y + ocz * rd.z;
+				const float cv = ocx * ocx + ocy * ocy + ocz * ocz - rad * rad;
+				const float disc = b * b - cv;
+				if (disc < 0.f) continue;
+				const float t = -b - std::sqrt(disc);
+				if (t > 0.f && t < bestT)
+				{
+					bestT = t;
+					bestEnv = i;
+					bestOff = off;
+					bestHitPt = Vec3(ro.x + rd.x * t, ro.y + rd.y * t, ro.z + rd.z * t);
+					const Quat cQInv(-cQ.x, -cQ.y, -cQ.z, cQ.w);
+					bestLocalA = quatRotate(cQInv, Vec3(bestHitPt.x - cPos.x, bestHitPt.y - cPos.y,
+														bestHitPt.z - cPos.z));
+				}
+			}
+			if (bestEnv < 0) return false;
+			m_webGpuPickEnv = bestEnv;
+			m_webGpuPickLocalA = bestLocalA;
+			m_webGpuPickTarget = bestHitPt;
+			m_webGpuPickGridOff = bestOff;
+			EM_ASM({ if (window.B4WujiGPU) window.B4WujiGPU.setPull($0, $1, $2, $3, $4, $5, $6); }, bestEnv,
+				   bestLocalA.x, bestLocalA.y, bestLocalA.z, bestHitPt.x - bestOff.x, bestHitPt.y - bestOff.y,
+				   bestHitPt.z);
+			hitDist = bestT;
+			return true;
+		}
+#endif
 		if (m_useCpuCore)
 		{
 			const float* poses = wuji_poses();
@@ -736,6 +825,17 @@ public:
 			return;
 		}
 #endif
+#ifdef __EMSCRIPTEN__
+		if (m_useWebGpu && m_webGpuPickEnv >= 0)
+		{
+			m_webGpuPickTarget = Vec3(ro.x + rd.x * hitDist, ro.y + rd.y * hitDist, ro.z + rd.z * hitDist);
+			EM_ASM({ if (window.B4WujiGPU) window.B4WujiGPU.setPull($0, $1, $2, $3, $4, $5, $6); }, m_webGpuPickEnv,
+				   m_webGpuPickLocalA.x, m_webGpuPickLocalA.y, m_webGpuPickLocalA.z,
+				   m_webGpuPickTarget.x - m_webGpuPickGridOff.x, m_webGpuPickTarget.y - m_webGpuPickGridOff.y,
+				   m_webGpuPickTarget.z);
+			return;
+		}
+#endif
 		if (m_useCpuCore && m_cpuPickActive)
 		{
 			m_cpuPickTarget = Vec3(ro.x + rd.x * hitDist, ro.y + rd.y * hitDist, ro.z + rd.z * hitDist);
@@ -754,6 +854,14 @@ public:
 		{
 			wuji_eval_clear_pick(m_evalHandle);
 			m_cudaPickEnv = -1;
+			return;
+		}
+#endif
+#ifdef __EMSCRIPTEN__
+		if (m_useWebGpu && m_webGpuPickEnv >= 0)
+		{
+			EM_ASM({ if (window.B4WujiGPU) window.B4WujiGPU.clearPull(); });
+			m_webGpuPickEnv = -1;
 			return;
 		}
 #endif
@@ -1049,6 +1157,151 @@ private:
 		std::snprintf(buf, sizeof(buf),
 					  "%d envs (%d shown) | goals/min %.1f | drop %.1f%% | ori %.2f rad | %.2fM env-steps/s",
 					  m_numEnvs, m_renderN, m_stats[0], m_stats[1] * 100.0, m_stats[2], m_envStepsPerSec * 1e-6);
+		ctx.statusText = buf;
+	}
+#endif
+
+#ifdef __EMSCRIPTEN__
+	static bool webGpuWujiEnabled()
+	{
+		return EM_ASM_INT({
+			return (window.B4WujiGPU && window.B4WujiGPU.isSupported() && window.B4WujiGPU.isEnabled()) ? 1 : 0;
+		}) != 0;
+	}
+
+	static int webGpuWujiHands()
+	{
+		return std::clamp(EM_ASM_INT({ return window.B4WujiGPU ? window.B4WujiGPU.numHands() : 16; }), 1, 64);
+	}
+
+	bool setupWebGpuEval(ExampleContext& ctx)
+	{
+		m_webGpuHands = webGpuWujiHands();
+		m_numEnvs = m_webGpuHands;
+		m_renderN = m_webGpuHands;
+		m_gridCols = int(std::ceil(std::sqrt(double(m_renderN))));
+		m_gridRows = (m_renderN + m_gridCols - 1) / m_gridCols;
+		m_closeupApplied = (m_renderN <= 1);
+		ctx.params->setBool("Close-Up Camera", m_closeupApplied);
+
+		std::vector<const WujiMeshEntry*> linkMeshes;
+		const WujiMeshEntry* dieMesh = nullptr;
+		for (const auto& m : m_meshPack.meshes)
+		{
+			if (m.name == "die") dieMesh = &m;
+			else linkMeshes.push_back(&m);
+		}
+		if (linkMeshes.empty() || !dieMesh) return false;
+
+		m_linkIds.clear();
+		m_linkIds.reserve(linkMeshes.size());
+		for (const auto* m : linkMeshes) m_linkIds.push_back(m->link);
+
+		const int numLinks = int(linkMeshes.size());
+		const int totalInst = 1 + (numLinks + 2) * m_renderN;
+		ctx.scene->reserveInstances(totalInst + 32);
+
+		// Studio floor enlarged to fit the WebGPU hand grid.
+		const float floorHalfX = std::max(2.0f, float(m_gridCols) * kSpacingX * 0.5f + 0.8f);
+		const float floorHalfY = std::max(2.0f, float(m_gridRows) * kSpacingY * 0.5f + 0.8f);
+		const int floorShape = ctx.scene->registerBox(1.f, 1.f, 1.f);
+		ctx.scene->setShapeMaterial(floorShape, MaterialType::Lambertian, 0.35f);
+		ctx.scene->addInstance(floorShape, Vec3(-0.05f, 0.f, 0.405f), Quat(), Vec3(0.95f, 0.95f, 0.95f),
+							   Vec3(floorHalfX, floorHalfY, 0.01f), 1.f);
+
+		// Shape-major instance layout matching setupCudaEval: [link0*N, link1*N, ..., cube*N, goal*N].
+		m_instanceHandles.clear();
+		m_instanceHandles.reserve(size_t(numLinks + 2) * size_t(m_renderN));
+		for (const auto* m : linkMeshes)
+		{
+			const int shape = registerMeshFromPack(*ctx.scene, *m, -1);
+			const Vec3 srgb(linearToSrgb(m->color.x), linearToSrgb(m->color.y), linearToSrgb(m->color.z));
+			for (int i = 0; i < m_renderN; ++i)
+				m_instanceHandles.push_back(ctx.scene->addInstance(shape, Vec3(0.f, 0.f, -50.f), Quat(), srgb));
+		}
+
+		const std::string assetsDir = m_wujiDocsDir + "/assets";
+		const int redTex = loadPngTexture(*ctx.scene, assetsDir + "/die_red.png", Vec3(0.84f, 0.12f, 0.12f));
+		const int blueTex = loadPngTexture(*ctx.scene, assetsDir + "/die_blue.png", Vec3(0.14f, 0.36f, 0.86f));
+		const float ch = m_meshPack.cubeHalf;
+		const float gh = m_meshPack.goalScale * ch;
+		const int cubeShape = registerMeshFromPack(*ctx.scene, *dieMesh, redTex);
+		const int goalShape = registerMeshFromPack(*ctx.scene, *dieMesh, blueTex);
+		for (int i = 0; i < m_renderN; ++i)
+			m_instanceHandles.push_back(ctx.scene->addInstance(cubeShape, Vec3(0.f, 0.f, -50.f), Quat(),
+															   Vec3(1.f, 1.f, 1.f), Vec3(ch, ch, ch), 1.f));
+		for (int i = 0; i < m_renderN; ++i)
+			m_instanceHandles.push_back(ctx.scene->addInstance(goalShape, Vec3(0.f, 0.f, -50.f), Quat(),
+															   Vec3(1.f, 1.f, 1.f), Vec3(gh, gh, gh), 1.f));
+
+		m_webGpuPoses.assign(size_t(m_renderN) * 245u, 0.f);
+		m_webGpuPickEnv = -1;
+		const bool trainCfg = (ctx.params->getInt("Eval Config", 0) == 1);
+		const unsigned seed = static_cast<unsigned>(std::max(0, ctx.params->getInt("Seed", 2027)));
+		EM_ASM({ if (window.B4WujiGPU) window.B4WujiGPU.reset($0, $1); }, int(seed), trainCfg ? 1 : 0);
+
+		ctx.scene->commitTransforms();
+		ctx.bodyCount = (numLinks + 2) * m_renderN;
+		ctx.contactCount = 0;
+		ctx.statusText = "Wuji Hand 2 (WebGPU): compiling shaders...";
+		return true;
+	}
+
+	void stepWebGpuEval(ExampleContext& ctx, float dt)
+	{
+		const bool ready = EM_ASM_INT({ return (window.B4WujiGPU && window.B4WujiGPU.isReady()) ? 1 : 0; }) != 0;
+		if (!ready)
+		{
+			ctx.statusText = "Wuji Hand 2 (WebGPU): compiling WGSL kernels...";
+			return;
+		}
+		m_accumDt += std::min(dt, 0.1f);
+		int stepsToRun = 0;
+		while (m_accumDt >= kPolicyDt && stepsToRun < 4)
+		{
+			m_accumDt -= kPolicyDt;
+			++stepsToRun;
+		}
+		EM_ASM({ if (window.B4WujiGPU) window.B4WujiGPU.step($0); }, stepsToRun);
+		m_policySteps += stepsToRun;
+
+		const int got = EM_ASM_INT(
+			{ return window.B4WujiGPU ? window.B4WujiGPU.copyPoses($0, $1) : 0; }, m_webGpuPoses.data(),
+			int(m_webGpuPoses.size()));
+		if (got >= m_renderN * 245)
+		{
+			const int numLinks = int(m_linkIds.size());
+			for (int i = 0; i < m_renderN; ++i)
+			{
+				const int gx = i % m_gridCols;
+				const int gy = i / m_gridCols;
+				const float ox = (float(gx) - 0.5f * float(m_gridCols - 1)) * kSpacingX;
+				const float oy = (float(gy) - 0.5f * float(m_gridRows - 1)) * kSpacingY;
+				const float* wp = m_webGpuPoses.data() + size_t(i) * 245u;
+				for (int k = 0; k < numLinks; ++k)
+				{
+					const int link = m_linkIds[size_t(k)];
+					if (link < 0 || link >= kWujiNL) continue;
+					const float* p = wp + 7 * link;
+					ctx.scene->setTransform(m_instanceHandles[size_t(k * m_renderN + i)],
+											Vec3(p[0] + ox, p[1] + oy, p[2]), Quat(p[3], p[4], p[5], p[6]));
+				}
+				const float* cp = wp + 7 * kWujiNL;
+				const float* gp = wp + 7 * (kWujiNL + 1);
+				ctx.scene->setTransform(m_instanceHandles[size_t(numLinks * m_renderN + i)],
+										Vec3(cp[0] + ox, cp[1] + oy, cp[2]), Quat(cp[3], cp[4], cp[5], cp[6]));
+				ctx.scene->setTransform(m_instanceHandles[size_t((numLinks + 1) * m_renderN + i)],
+										Vec3(gp[0] + ox, gp[1] + oy, gp[2]), Quat(gp[3], gp[4], gp[5], gp[6]));
+			}
+			ctx.scene->commitTransforms();
+		}
+
+		EM_ASM({ if (window.B4WujiGPU) window.B4WujiGPU.copyStats($0); }, m_stats);
+		ctx.bodyCount = (int(m_linkIds.size()) + 2) * m_renderN;
+		ctx.contactCount = 0;
+		char buf[192];
+		std::snprintf(buf, sizeof(buf), "Wuji Hand 2 (WebGPU x%d) | goals %.0f (%.1f/min/hand) | drops %.0f",
+					  m_renderN, m_stats[0], m_stats[1], m_stats[2]);
 		ctx.statusText = buf;
 	}
 #endif
@@ -1602,6 +1855,12 @@ private:
 		m_linkIds.clear();
 		if (m_useCpuCore) wuji_clear_pick();
 		m_useCpuCore = false;
+#ifdef __EMSCRIPTEN__
+		if (m_useWebGpu) EM_ASM({ if (window.B4WujiGPU) window.B4WujiGPU.clearPull(); });
+		m_useWebGpu = false;
+		m_webGpuPickEnv = -1;
+		m_webGpuPoses.clear();
+#endif
 		m_cpuPickActive = false;
 		m_instanceHandles.clear();
 		m_cpuPos3.clear();
@@ -1622,6 +1881,13 @@ private:
 	void* m_evalHandle = nullptr;
 	bool m_useCudaEval = false;
 	bool m_useCpuCore = false;
+	bool m_useWebGpu = false;
+	int m_webGpuHands = 0;
+	std::vector<float> m_webGpuPoses;
+	int m_webGpuPickEnv = -1;
+	Vec3 m_webGpuPickLocalA{};
+	Vec3 m_webGpuPickTarget{};
+	Vec3 m_webGpuPickGridOff{};
 	bool m_cpuPickActive = false;
 	Vec3 m_cpuPickLocalA{};
 	Vec3 m_cpuPickTarget{};
